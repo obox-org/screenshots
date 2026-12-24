@@ -58,7 +58,9 @@ jobs:
             libdbus-1-dev \
             libpipewire-0.3-dev \
             libwayland-dev \
-            libegl-dev
+            libegl-dev \
+            libgbm-dev \
+            libdrm-dev
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
