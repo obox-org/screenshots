@@ -1,0 +1,98 @@
+name: Build & Release screenshots (.oix)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: win32-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bin_name: index.dll
+          - target: win32-arm64
+            os: windows-latest
+            rust_target: aarch64-pc-windows-msvc
+            bin_name: index.dll
+          - target: darwin-x64
+            os: macos-15
+            rust_target: x86_64-apple-darwin
+            bin_name: libindex.dylib
+          - target: darwin-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            bin_name: libindex.dylib
+          - target: linux-x64
+            os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            bin_name: libindex.so
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            bin_name: libindex.so
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build Rust cdylib
+        run: cargo build --release --target ${{ matrix.rust_target }}
+
+      - name: Package .oix archive
+        shell: bash
+        run: |
+          node scripts/package-oix.mjs \
+            --target "${{ matrix.target }}" \
+            --binary "target/${{ matrix.rust_target }}/release/${{ matrix.bin_name }}" \
+            --out-dir dist
+
+      - name: Upload .oix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oix-${{ matrix.target }}
+          path: dist/*.oix
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all .oix artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum *.oix > SHA256SUMS.txt
+
+      - name: Create / Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.oix
+            release-assets/SHA256SUMS.txt
