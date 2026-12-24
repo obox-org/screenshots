@@ -519,7 +519,7 @@
 
       <div class="top-actions">
         <button class="btn" id="btnOpenShortcuts" title="配置全局快捷键">快捷键</button>
-        <button class="btn primary" id="btnQuickCapture">立即截屏</button>
+        <button class="btn primary" id="btnQuickCapture">全屏蒙版截屏</button>
       </div>
     </header>
 
@@ -529,7 +529,7 @@
         <div class="subbar">
           <select id="captureSourceSelect" style="max-width: 240px;"></select>
           <button class="btn" id="btnRefreshSources" title="刷新屏幕与窗口源">刷新源</button>
-          <button class="btn primary" id="btnCaptureNow">捕获画面</button>
+          <button class="btn primary" id="btnCaptureNow">截取所选屏幕</button>
           <label class="btn" style="cursor:pointer;">
             导入图片
             <input type="file" id="fileImportImage" accept="image/*" style="display:none;" />
@@ -592,6 +592,7 @@
       <section class="panel" id="panel-scroll">
         <div class="subbar">
           <select id="scrollSourceSelect" style="max-width: 220px;"></select>
+          <button class="btn" id="btnScrollPickRegion">蒙版框选区域</button>
           <button class="btn primary" id="btnScrollAddFrame">+ 捕获当前帧</button>
           <button class="btn" id="btnScrollAutoToggle">开始自动连拍</button>
           <select id="scrollIntervalSelect" style="width:92px;">
@@ -641,8 +642,8 @@
           <select id="recordSourceSelect" style="max-width: 220px;"></select>
           <button class="btn" id="btnRecordRefreshPreview">刷新预览</button>
           <div class="divider-v"></div>
-          <button class="btn active-tool" id="btnRecModeFull">全屏/窗口录屏</button>
-          <button class="btn" id="btnRecModeRegion">指定区域录屏</button>
+          <button class="btn active-tool" id="btnRecModeFull">整屏/多屏录屏</button>
+          <button class="btn" id="btnRecModeRegion">蒙版框选录屏</button>
           <div class="divider-v"></div>
           <span class="badge mono" id="recRegionBadge">全屏录制</span>
           <div style="margin-left:auto; display:flex; align-items:center; gap:6px;">
@@ -671,9 +672,10 @@
               <div class="field">
                 <label for="recFps">帧率 (FPS)</label>
                 <select id="recFps">
-                  <option value="15">15 fps (极省体积)</option>
-                  <option value="30" selected>30 fps (流畅推荐)</option>
-                  <option value="60">60 fps (高帧率)</option>
+                  <option value="10">10 fps (超省体积)</option>
+                  <option value="15">15 fps (流畅省流)</option>
+                  <option value="24" selected>24 fps (Rust 原生推荐)</option>
+                  <option value="30">30 fps (高帧率)</option>
                 </select>
               </div>
               <div class="field">
@@ -684,10 +686,9 @@
                   <option value="ultra">超清 (10.0 Mbps)</option>
                 </select>
               </div>
-              <label style="display:flex; align-items:center; gap:8px; font-size:12px; color:var(--wb-text-secondary); cursor:pointer; margin-top:4px;">
-                <input type="checkbox" id="recMicAudio" />
-                <span>同时录制麦克风音频</span>
-              </label>
+              <div style="font-size:11.5px; color:var(--wb-text-muted); margin-top:4px; line-height:1.45;">
+                由 Rust 原生 <b>xcap</b> 引擎直接采集多屏像素并实时流式封装为 MJPEG AVI 视频（支持全屏蒙版选区 + 红色虚线录制框）。
+              </div>
             </div>
 
             <div class="card" id="recRegionPresetsCard" style="display:none;">
@@ -701,9 +702,13 @@
             </div>
 
             <div class="card" id="recOutputCard" style="display:none;">
-              <div style="font-weight:600; font-size:12.5px;">录制完成</div>
-              <div class="mono" style="font-size:11.5px; color:var(--wb-text-secondary);" id="recOutputInfo"></div>
-              <button class="btn primary" id="btnSaveVideo">保存视频 (.webm)</button>
+              <div style="font-weight:600; font-size:12.5px;">录制完成 (.avi)</div>
+              <div class="mono" style="font-size:11.5px; color:var(--wb-text-secondary); word-break:break-all;" id="recOutputInfo"></div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button class="btn primary" id="btnSaveVideo">另存视频 (.avi)</button>
+                <button class="btn" id="btnOpenVideoFile">播放</button>
+                <button class="btn" id="btnRevealVideoFile">定位文件</button>
+              </div>
             </div>
           </aside>
 
@@ -1017,46 +1022,107 @@
       execCmd('obox.openSettings', 'ai').catch(() => {});
     });
 
-    // ==================== CAPTURE SOURCES ====================
+    // ==================== NATIVE RUST MULTI-MONITOR SOURCES ====================
+    function buildCapturePayloadFromSourceVal(val) {
+      if (!val || val === 'all') {
+        return { allMonitors: val === 'all' };
+      }
+      if (String(val).startsWith('mon:')) {
+        const idx = Number(String(val).slice(4));
+        const mon = (state.monitors || []).find((m) => m.index === idx);
+        return {
+          monitorIndex: idx,
+          displayId: mon ? mon.id : undefined,
+        };
+      }
+      return { sourceId: val };
+    }
+
     async function refreshSources() {
-      let list = [];
+      let monitors = [];
       try {
-        if (obox && obox.env && obox.env.listCaptureSources) {
-          const resp = await obox.env.listCaptureSources({ includeWindows: true, thumbnailWidth: 320, thumbnailHeight: 180 });
-          list = Array.isArray(resp) ? resp : (resp && Array.isArray(resp.sources) ? resp.sources : []);
+        const res = await execCmd('screenshots.listMonitors');
+        if (res && res.ok && Array.isArray(res.monitors)) {
+          monitors = res.monitors;
         }
       } catch (e) {
-        console.warn('listCaptureSources failed:', e);
+        console.warn('screenshots.listMonitors failed:', e);
       }
-      state.sources = Array.isArray(list) ? list : [];
+      state.monitors = monitors;
+
+      let fallbackSources = [];
+      if (monitors.length === 0) {
+        try {
+          if (obox && obox.env && obox.env.listCaptureSources) {
+            const resp = await obox.env.listCaptureSources({ includeWindows: false, thumbnailWidth: 320, thumbnailHeight: 180 });
+            fallbackSources = Array.isArray(resp) ? resp : (resp && Array.isArray(resp.sources) ? resp.sources : []);
+          }
+        } catch {}
+      }
+      state.sources = fallbackSources;
+
       const selects = [$('captureSourceSelect'), $('scrollSourceSelect'), $('recordSourceSelect')];
       for (const sel of selects) {
         const prev = sel.value;
         sel.innerHTML = '';
-        if (state.sources.length === 0) {
+        if (monitors.length > 0) {
+          for (const m of monitors) {
+            const opt = document.createElement('option');
+            opt.value = 'mon:' + m.index;
+            const tag = m.isPrimary ? '[主屏] ' : `[屏幕 ${m.index + 1}] `;
+            const sf = m.scaleFactor && m.scaleFactor !== 1 ? ` @${Math.round(m.scaleFactor * 100)}%` : '';
+            opt.textContent = `${tag}${m.name} (${m.width}×${m.height}${sf})`;
+            sel.appendChild(opt);
+          }
+          if (monitors.length > 1) {
+            const allOpt = document.createElement('option');
+            allOpt.value = 'all';
+            allOpt.textContent = `[全部 ${monitors.length} 块屏幕拼接]`;
+            sel.appendChild(allOpt);
+          }
+        } else if (fallbackSources.length > 0) {
+          for (const src of fallbackSources) {
+            const opt = document.createElement('option');
+            opt.value = src.id;
+            opt.textContent = '[屏幕] ' + (src.name || src.id);
+            sel.appendChild(opt);
+          }
+        } else {
           const opt = document.createElement('option');
           opt.value = '';
           opt.textContent = '默认主屏幕';
           sel.appendChild(opt);
-        } else {
-          for (const src of state.sources) {
-            const opt = document.createElement('option');
-            opt.value = src.id;
-            const prefix = String(src.id || '').startsWith('screen:') ? '[屏幕] ' : '[窗口] ';
-            opt.textContent = prefix + (src.name || src.id);
-            sel.appendChild(opt);
-          }
-          if (prev && state.sources.some((s) => s.id === prev)) {
-            sel.value = prev;
-          }
+        }
+        if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
+          sel.value = prev;
         }
       }
     }
 
-    async function captureSingleFrame(sourceId) {
+    async function captureSingleFrame(sourceVal, explicitSelection) {
+      // Prefer native Rust xcap multi-monitor capture
+      try {
+        const payload = explicitSelection
+          ? {
+              allMonitors: Boolean(explicitSelection.allMonitors || explicitSelection.displayId === 'all'),
+              displayId: explicitSelection.displayId,
+              displayBounds: explicitSelection.displayBounds,
+              localBounds: explicitSelection.localBounds,
+              bounds: explicitSelection.bounds,
+              scaleFactor: explicitSelection.scaleFactor,
+            }
+          : buildCapturePayloadFromSourceVal(sourceVal);
+        const res = await execCmd('screenshots.captureRegion', payload);
+        if (res && res.ok && res.dataUrl) {
+          return res;
+        }
+      } catch (rustErr) {
+        console.warn('Rust captureRegion failed, trying Electron fallback:', rustErr);
+      }
+
       if (obox && obox.env && obox.env.captureScreen) {
         const res = await obox.env.captureScreen({
-          sourceId: sourceId || undefined,
+          sourceId: sourceVal && !String(sourceVal).startsWith('mon:') && sourceVal !== 'all' ? sourceVal : undefined,
           maxWidth: 2560,
           maxHeight: 1440,
         });
@@ -1065,7 +1131,7 @@
         }
         throw new Error((res && res.error) || '截屏失败');
       }
-      // Browser web-preview fallback: generate crisp demo canvas so UI remains testable
+      // Browser web-preview fallback
       const c = document.createElement('canvas');
       c.width = 1280;
       c.height = 720;
@@ -1080,8 +1146,8 @@
       g.fillText('obox Screenshots Web Preview Canvas', 64, 120);
       g.fillStyle = '#94a3b8';
       g.font = '18px monospace';
-      g.fillText('Install in Electron desktop obox for full OS screen & window capture.', 64, 165);
-      return { ok: true, dataUrl: c.toDataURL('image/png'), width: 1280, height: 720, sourceId: 'preview' };
+      g.fillText('Install in Electron desktop obox for native Rust multi-screen capture & recording.', 64, 165);
+      return { ok: true, dataUrl: c.toDataURL('image/png'), width: 1280, height: 720 };
     }
 
     function loadImage(src) {
@@ -1769,24 +1835,38 @@
       runAiOcrTranslate();
     });
 
-    async function triggerCaptureNow() {
-      switchTab('capture');
+    async function triggerOverlayCapture() {
       try {
-        $('btnCaptureNow').disabled = true;
         $('btnQuickCapture').disabled = true;
-        const res = await captureSingleFrame($('captureSourceSelect').value);
-        await loadRawImageIntoCrop(res.dataUrl, false);
-        showToast('已捕获画面，请拖拽框选区域或双击确认');
+        const res = await execCmd('screenshots.capture');
+        if (res && res.canceled) {
+          showToast('已取消全屏蒙版截屏');
+          return;
+        }
+        await checkPendingAction();
       } catch (e) {
-        showToast('截屏失败: ' + (e.message || e));
+        showToast('全屏蒙版截屏失败: ' + (e.message || e));
       } finally {
-        $('btnCaptureNow').disabled = false;
         $('btnQuickCapture').disabled = false;
       }
     }
 
+    async function triggerCaptureNow() {
+      switchTab('capture');
+      try {
+        $('btnCaptureNow').disabled = true;
+        const res = await captureSingleFrame($('captureSourceSelect').value);
+        await loadRawImageIntoCrop(res.dataUrl, false);
+        showToast('已通过 Rust 捕获所选屏幕，可继续微调选区或双击进入标注');
+      } catch (e) {
+        showToast('截屏失败: ' + (e.message || e));
+      } finally {
+        $('btnCaptureNow').disabled = false;
+      }
+    }
+
     $('btnCaptureNow').addEventListener('click', triggerCaptureNow);
-    $('btnQuickCapture').addEventListener('click', triggerCaptureNow);
+    $('btnQuickCapture').addEventListener('click', triggerOverlayCapture);
     $('btnRefreshSources').addEventListener('click', async () => {
       await refreshSources();
       showToast('已刷新屏幕与窗口源');
@@ -1865,17 +1945,40 @@
 
     async function captureScrollFrame() {
       try {
-        const res = await captureSingleFrame($('scrollSourceSelect').value);
+        const res = await captureSingleFrame($('scrollSourceSelect').value, state.scrollSelection || null);
         state.scrollFrames.push({
           dataUrl: res.dataUrl,
           width: res.width || 0,
           height: res.height || 0,
         });
         renderScrollFilmstrip();
-        showToast(`已捕获滚动帧 #${state.scrollFrames.length}`);
+        showToast(`已捕获滚动帧 #${state.scrollFrames.length} (${res.width}×${res.height})`);
       } catch (e) {
         showToast('捕获帧失败: ' + (e.message || e));
       }
+    }
+
+    if ($('btnScrollPickRegion')) {
+      $('btnScrollPickRegion').addEventListener('click', async () => {
+        try {
+          if (obox && obox.env && obox.env.selectScreenRegion) {
+            const sel = await obox.env.selectScreenRegion({ mode: 'scroll' });
+            if (!sel || sel.canceled || !sel.ok) {
+              showToast('已取消选择滚动区域');
+              return;
+            }
+            state.scrollSelection = sel;
+            const b = sel.bounds || sel.localBounds;
+            showToast(b ? `已锁定滚动区域 ${b.width}×${b.height}` : '已锁定滚动区域');
+            await captureScrollFrame();
+          } else {
+            await execCmd('screenshots.scrollCapture');
+            await checkPendingAction();
+          }
+        } catch (e) {
+          showToast('选择滚动区域失败: ' + (e.message || e));
+        }
+      });
     }
 
     function stopScrollAuto() {
@@ -1984,342 +2087,332 @@
       saveImageToFile(state.scrollStitchedUrl, 'scroll', sz.width, sz.height);
     });
 
-    // ==================== TAB 3: SCREEN & REGION RECORDING ====================
+    // ==================== TAB 3: NATIVE RUST MULTI-SCREEN & REGION RECORDING ====================
     const recCanvas = $('recPreviewCanvas');
     const recCtx = recCanvas.getContext('2d');
+    state.recNativeActive = false;
+    state.recNativePaused = false;
+    state.recPollTimer = null;
+    state.recSelection = null;
+    state.recOutputFilePath = '';
 
     function setRecMode(mode) {
       state.recMode = mode;
       $('btnRecModeFull').classList.toggle('active-tool', mode === 'full');
       $('btnRecModeRegion').classList.toggle('active-tool', mode === 'region');
       $('recRegionPresetsCard').style.display = mode === 'region' ? 'flex' : 'none';
-      if (mode === 'region' && !state.recRegion) {
-        state.recRegion = { x: 0.15, y: 0.15, w: 0.7, h: 0.7 };
+      if (mode === 'full') {
+        state.recSelection = null;
+        $('recRegionBadge').textContent = $('recordSourceSelect').value === 'all' ? '全部屏幕拼接录制' : '整屏录制';
+      } else if (state.recSelection && state.recSelection.bounds) {
+        const b = state.recSelection.bounds;
+        $('recRegionBadge').textContent = `蒙版选区 ${b.width}×${b.height}`;
+      } else {
+        $('recRegionBadge').textContent = '待框选录制区域';
       }
       renderRecordPreview();
     }
 
-    $('btnRecModeFull').addEventListener('click', () => setRecMode('full'));
-    $('btnRecModeRegion').addEventListener('click', () => setRecMode('region'));
-
-    $('btnRecPresetCenter169').addEventListener('click', () => {
-      state.recRegion = { x: 0.1, y: 0.1, w: 0.8, h: 0.8 };
-      renderRecordPreview();
-    });
-    $('btnRecPresetCenter43').addEventListener('click', () => {
-      state.recRegion = { x: 0.18, y: 0.1, w: 0.64, h: 0.8 };
-      renderRecordPreview();
-    });
-    $('btnRecPresetFull').addEventListener('click', () => {
-      state.recRegion = { x: 0, y: 0, w: 1, h: 1 };
-      renderRecordPreview();
-    });
-
     function renderRecordPreview() {
-      if (!state.recPreviewImg) {
-        $('recRegionBadge').textContent = state.recMode === 'full' ? '全屏录制' : '区域录制 (请先刷新预览)';
-        return;
-      }
       const img = state.recPreviewImg;
-      recCanvas.width = img.naturalWidth || img.width;
-      recCanvas.height = img.naturalHeight || img.height;
-      recCtx.clearRect(0, 0, recCanvas.width, recCanvas.height);
-      recCtx.drawImage(img, 0, 0);
+      if (!img) return;
+      const maxW = Math.max(360, $('recStageWrap').clientWidth - 40);
+      const maxH = Math.max(240, $('recStageWrap').clientHeight - 40);
+      const scale = Math.min(1, maxW / img.naturalWidth, maxH / img.naturalHeight);
+      const cw = Math.max(1, Math.round(img.naturalWidth * scale));
+      const ch = Math.max(1, Math.round(img.naturalHeight * scale));
+      recCanvas.width = cw;
+      recCanvas.height = ch;
+      recCtx.clearRect(0, 0, cw, ch);
+      recCtx.drawImage(img, 0, 0, cw, ch);
+      $('recEmpty').style.display = 'none';
+      $('recPlaybackVideo').style.display = 'none';
+      $('recPreviewShell').style.display = 'inline-block';
 
-      if (state.recMode === 'region' && state.recRegion) {
+      if (state.recMode === 'region' && !state.recSelection && state.recRegion) {
         const r = state.recRegion;
-        const rx = Math.round(r.x * recCanvas.width);
-        const ry = Math.round(r.y * recCanvas.height);
-        const rw = Math.max(16, Math.round(r.w * recCanvas.width));
-        const rh = Math.max(16, Math.round(r.h * recCanvas.height));
-
+        const rx = Math.round(r.x * cw);
+        const ry = Math.round(r.y * ch);
+        const rw = Math.round(r.w * cw);
+        const rh = Math.round(r.h * ch);
         recCtx.save();
-        recCtx.fillStyle = 'rgba(0,0,0,0.52)';
-        recCtx.beginPath();
-        recCtx.rect(0, 0, recCanvas.width, recCanvas.height);
-        recCtx.rect(rx, ry, rw, rh);
-        recCtx.fill('evenodd');
+        recCtx.fillStyle = 'rgba(0,0,0,0.45)';
+        recCtx.fillRect(0, 0, cw, ch);
+        recCtx.clearRect(rx, ry, rw, rh);
+        recCtx.drawImage(img, r.x * img.naturalWidth, r.y * img.naturalHeight, r.w * img.naturalWidth, r.h * img.naturalHeight, rx, ry, rw, rh);
         recCtx.strokeStyle = '#ef4444';
-        recCtx.lineWidth = Math.max(3, Math.round(recCanvas.width / 420));
-        recCtx.setLineDash([10, 6]);
+        recCtx.lineWidth = 2;
+        recCtx.setLineDash([6, 4]);
         recCtx.strokeRect(rx + 1, ry + 1, rw - 2, rh - 2);
         recCtx.restore();
-
-        $('recRegionBadge').textContent = `区域 ${rx},${ry} · ${rw} × ${rh}`;
-      } else {
-        $('recRegionBadge').textContent = `全屏 ${recCanvas.width} × ${recCanvas.height}`;
+        const pxW = Math.round(r.w * img.naturalWidth);
+        const pxH = Math.round(r.h * img.naturalHeight);
+        $('recRegionBadge').textContent = `选区 ${pxW}×${pxH}`;
       }
     }
 
     async function refreshRecordPreview() {
       try {
-        const res = await captureSingleFrame($('recordSourceSelect').value);
-        state.recPreviewImg = await loadImage(res.dataUrl);
-        $('recEmpty').style.display = 'none';
-        $('recPlaybackVideo').style.display = 'none';
-        $('recPreviewShell').style.display = 'inline-block';
+        const res = await captureSingleFrame($('recordSourceSelect').value, state.recSelection || null);
+        const img = await loadImage(res.dataUrl);
+        state.recPreviewImg = img;
         renderRecordPreview();
       } catch (e) {
         showToast('刷新录屏预览失败: ' + (e.message || e));
       }
     }
 
-    $('btnRecordRefreshPreview').addEventListener('click', refreshRecordPreview);
-    $('recordSourceSelect').addEventListener('change', refreshRecordPreview);
+    async function pickRecordRegionWithOverlay() {
+      try {
+        if (obox && obox.env && obox.env.selectScreenRegion) {
+          const sel = await obox.env.selectScreenRegion({ mode: 'record' });
+          if (!sel || sel.canceled || !sel.ok) {
+            showToast('已取消区域框选');
+            return false;
+          }
+          state.recSelection = sel;
+          setRecMode('region');
+          await startScreenRecording();
+          return true;
+        }
+      } catch (e) {
+        showToast('全屏蒙版选区失败: ' + (e.message || e));
+      }
+      return false;
+    }
 
-    recCanvas.addEventListener('mousedown', (ev) => {
-      if (state.recMode !== 'region' || !state.recPreviewImg || state.recMediaRecorder) return;
-      const pt = canvasPoint(recCanvas, ev);
-      state.recDragging = {
-        sx: pt.x / recCanvas.width,
-        sy: pt.y / recCanvas.height,
-      };
+    $('btnRecModeFull').addEventListener('click', () => setRecMode('full'));
+    $('btnRecModeRegion').addEventListener('click', async () => {
+      const started = await pickRecordRegionWithOverlay();
+      if (!started) setRecMode('region');
     });
-    recCanvas.addEventListener('mousemove', (ev) => {
-      if (!state.recDragging) return;
-      const pt = canvasPoint(recCanvas, ev);
-      const nx = pt.x / recCanvas.width;
-      const ny = pt.y / recCanvas.height;
+    $('btnRecordRefreshPreview').addEventListener('click', refreshRecordPreview);
+    $('recordSourceSelect').addEventListener('change', () => {
+      state.recSelection = null;
+      if (state.recMode === 'full') setRecMode('full');
+      refreshRecordPreview();
+    });
+
+    $('btnRecPresetCenter169').addEventListener('click', () => {
+      state.recSelection = null;
+      state.recRegion = { x: 0.15, y: 0.15, w: 0.7, h: 0.7 };
+      renderRecordPreview();
+    });
+    $('btnRecPresetCenter43').addEventListener('click', () => {
+      state.recSelection = null;
+      state.recRegion = { x: 0.2, y: 0.15, w: 0.6, h: 0.7 };
+      renderRecordPreview();
+    });
+    $('btnRecPresetFull').addEventListener('click', () => {
+      state.recSelection = null;
+      state.recRegion = { x: 0, y: 0, w: 1, h: 1 };
+      setRecMode('full');
+    });
+
+    // Optional drag-select on preview canvas fallback
+    recCanvas.addEventListener('mousedown', (ev) => {
+      if (state.recMode !== 'region' || state.recNativeActive) return;
+      state.recSelection = null;
+      const rect = recCanvas.getBoundingClientRect();
+      const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      state.recDragStart = { x: nx, y: ny };
+    });
+    window.addEventListener('mousemove', (ev) => {
+      if (!state.recDragStart) return;
+      const rect = recCanvas.getBoundingClientRect();
+      const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
       state.recRegion = {
-        x: Math.min(state.recDragging.sx, nx),
-        y: Math.min(state.recDragging.sy, ny),
-        w: Math.max(0.05, Math.abs(nx - state.recDragging.sx)),
-        h: Math.max(0.05, Math.abs(ny - state.recDragging.sy)),
+        x: Math.min(state.recDragStart.x, nx),
+        y: Math.min(state.recDragStart.y, ny),
+        w: Math.max(0.05, Math.abs(nx - state.recDragStart.x)),
+        h: Math.max(0.05, Math.abs(ny - state.recDragStart.y)),
       };
       renderRecordPreview();
     });
-    window.addEventListener('mouseup', () => { state.recDragging = null; });
+    window.addEventListener('mouseup', () => {
+      state.recDragStart = null;
+    });
 
     function formatElapsed(ms) {
       const sec = Math.max(0, Math.floor(ms / 1000));
-      const mm = String(Math.floor(sec / 60)).padStart(2, '0');
-      const ss = String(sec % 60).padStart(2, '0');
-      return `${mm}:${ss}`;
+      const m = String(Math.floor(sec / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `${m}:${s}`;
     }
 
-    function computeOutputDimensions(srcW, srcH, clarity) {
-      if (clarity === 'source') {
-        return { w: Math.max(2, srcW & ~1), h: Math.max(2, srcH & ~1) };
+    function updateRecControlsUi(recording, paused) {
+      state.recNativeActive = recording;
+      state.recNativePaused = paused;
+      $('recLiveBadge').style.display = recording ? 'inline-flex' : 'none';
+      $('btnStartRecord').style.display = recording ? 'none' : 'inline-flex';
+      $('btnPauseRecord').style.display = recording ? 'inline-flex' : 'none';
+      $('btnPauseRecord').textContent = paused ? '继续' : '暂停';
+      $('btnStopRecord').style.display = recording ? 'inline-flex' : 'none';
+    }
+
+    function stopRecordingPoller() {
+      if (state.recPollTimer) {
+        clearInterval(state.recPollTimer);
+        state.recPollTimer = null;
       }
-      const maxW = clarity === '720p' ? 1280 : 1920;
-      const maxH = clarity === '720p' ? 720 : 1080;
-      const scale = Math.min(1, maxW / Math.max(1, srcW), maxH / Math.max(1, srcH));
-      return {
-        w: Math.max(2, Math.round(srcW * scale) & ~1),
-        h: Math.max(2, Math.round(srcH * scale) & ~1),
+    }
+
+    function startRecordingPoller() {
+      stopRecordingPoller();
+      const pollOnce = async () => {
+        try {
+          const st = await execCmd('screenshots.recordingStatus');
+          if (!st || !st.recording) {
+            stopRecordingPoller();
+            updateRecControlsUi(false, false);
+            return;
+          }
+          updateRecControlsUi(true, Boolean(st.paused));
+          const mb = ((st.bytesWritten || 0) / (1024 * 1024)).toFixed(2);
+          $('recTimerText').textContent = `${formatElapsed(st.durationMs || 0)} · ${st.frameCount || 0}f · ${mb}MB`;
+          if (st.previewDataUrl) {
+            const img = await loadImage(st.previewDataUrl);
+            state.recPreviewImg = img;
+            $('recEmpty').style.display = 'none';
+            $('recPlaybackVideo').style.display = 'none';
+            $('recPreviewShell').style.display = 'inline-block';
+            const maxW = Math.max(360, $('recStageWrap').clientWidth - 40);
+            const maxH = Math.max(240, $('recStageWrap').clientHeight - 40);
+            const scale = Math.min(1, maxW / img.naturalWidth, maxH / img.naturalHeight);
+            recCanvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+            recCanvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+            recCtx.clearRect(0, 0, recCanvas.width, recCanvas.height);
+            recCtx.drawImage(img, 0, 0, recCanvas.width, recCanvas.height);
+          }
+        } catch {}
       };
+      pollOnce();
+      state.recPollTimer = setInterval(pollOnce, 450);
     }
 
     async function startScreenRecording() {
-      const sourceId = $('recordSourceSelect').value;
-      const clarity = $('recResolution').value || '1080p';
-      const fps = Number($('recFps').value) || 30;
-      const bitrate = BITRATE_MAP[$('recBitrate').value] || 5000000;
-      const withMic = $('recMicAudio').checked;
-
+      if (state.recNativeActive) return;
       try {
-        let videoStream = null;
-        if (sourceId && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          try {
-            videoStream = await navigator.mediaDevices.getUserMedia({
-              audio: false,
-              video: {
-                mandatory: {
-                  chromeMediaSource: 'desktop',
-                  chromeMediaSourceId: sourceId,
-                  maxFrameRate: fps,
-                },
-              },
-            });
-          } catch (desktopErr) {
-            console.warn('Electron desktop getUserMedia fallback to getDisplayMedia:', desktopErr);
-          }
-        }
-        if (!videoStream && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
-          videoStream = await navigator.mediaDevices.getDisplayMedia({
-            video: { frameRate: fps },
-            audio: false,
-          });
-        }
-        if (!videoStream) {
-          throw new Error('当前环境不支持桌面流捕获');
-        }
+        const resolution = $('recResolution').value || '1080p';
+        const fps = Number($('recFps').value) || 24;
+        const bitrateMode = $('recBitrate').value || 'high';
 
-        state.recStream = videoStream;
-        const hiddenVideo = document.createElement('video');
-        hiddenVideo.srcObject = videoStream;
-        hiddenVideo.muted = true;
-        await hiddenVideo.play();
-
-        const vw = hiddenVideo.videoWidth || 1280;
-        const vh = hiddenVideo.videoHeight || 720;
-        const reg = state.recMode === 'region' && state.recRegion
-          ? state.recRegion
-          : { x: 0, y: 0, w: 1, h: 1 };
-        const sx = Math.round(reg.x * vw);
-        const sy = Math.round(reg.y * vh);
-        const sw = Math.max(16, Math.round(reg.w * vw));
-        const sh = Math.max(16, Math.round(reg.h * vh));
-        const outDims = computeOutputDimensions(sw, sh, clarity);
-
-        const offCanvas = document.createElement('canvas');
-        offCanvas.width = outDims.w;
-        offCanvas.height = outDims.h;
-        const offCtx = offCanvas.getContext('2d');
-
-        // Live preview canvas mirrors recording frame
-        $('recEmpty').style.display = 'none';
-        $('recPlaybackVideo').style.display = 'none';
-        $('recPreviewShell').style.display = 'inline-block';
-        recCanvas.width = outDims.w;
-        recCanvas.height = outDims.h;
-
-        const drawFrame = () => {
-          if (!state.recMediaRecorder) return;
-          if (state.recMediaRecorder.state === 'recording') {
-            offCtx.drawImage(hiddenVideo, sx, sy, sw, sh, 0, 0, outDims.w, outDims.h);
-            recCtx.drawImage(offCanvas, 0, 0);
-          }
-          state.recRafId = requestAnimationFrame(drawFrame);
+        let payload = {
+          resolution,
+          fps,
+          bitrateMode,
         };
 
-        const tracks = [...offCanvas.captureStream(fps).getVideoTracks()];
-        if (withMic && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          try {
-            state.recMicStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            tracks.push(...state.recMicStream.getAudioTracks());
-          } catch (micErr) {
-            showToast('麦克风不可用，已切换为仅画面录制');
+        if (state.recSelection) {
+          payload = {
+            ...payload,
+            allMonitors: Boolean(state.recSelection.allMonitors || state.recSelection.displayId === 'all'),
+            displayId: state.recSelection.displayId,
+            displayBounds: state.recSelection.displayBounds,
+            localBounds: state.recSelection.localBounds,
+            bounds: state.recSelection.bounds,
+            scaleFactor: state.recSelection.scaleFactor,
+          };
+        } else {
+          const base = buildCapturePayloadFromSourceVal($('recordSourceSelect').value);
+          payload = { ...payload, ...base };
+          if (state.recMode === 'region' && state.recRegion && !base.allMonitors) {
+            const mon = (state.monitors || []).find((m) => m.index === base.monitorIndex) || (state.monitors || [])[0];
+            if (mon) {
+              const r = state.recRegion;
+              payload.displayBounds = { x: mon.x, y: mon.y, width: mon.width, height: mon.height };
+              payload.localBounds = {
+                x: Math.round(r.x * mon.width),
+                y: Math.round(r.y * mon.height),
+                width: Math.max(16, Math.round(r.w * mon.width)),
+                height: Math.max(16, Math.round(r.h * mon.height)),
+              };
+            }
           }
         }
 
-        const combinedStream = new MediaStream(tracks);
-        const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-          ? 'video/webm;codecs=vp9'
-          : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-            ? 'video/webm;codecs=vp8'
-            : 'video/webm';
-
-        state.recChunks = [];
-        state.recBlob = null;
-        const recorder = new MediaRecorder(combinedStream, {
-          mimeType: mime,
-          videoBitsPerSecond: bitrate,
-        });
-        state.recMediaRecorder = recorder;
-
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) state.recChunks.push(ev.data);
-        };
-        recorder.onstop = () => {
-          cancelAnimationFrame(state.recRafId);
-          clearInterval(state.recTimerId);
-          state.recMediaRecorder = null;
-          if (state.recStream) {
-            state.recStream.getTracks().forEach((t) => t.stop());
-            state.recStream = null;
-          }
-          if (state.recMicStream) {
-            state.recMicStream.getTracks().forEach((t) => t.stop());
-            state.recMicStream = null;
-          }
-          $('recLiveBadge').style.display = 'none';
-          $('btnStartRecord').style.display = 'inline-flex';
-          $('btnPauseRecord').style.display = 'none';
-          $('btnStopRecord').style.display = 'none';
-
-          if (state.recChunks.length > 0) {
-            state.recBlob = new Blob(state.recChunks, { type: mime });
-            const objUrl = URL.createObjectURL(state.recBlob);
-            const player = $('recPlaybackVideo');
-            player.src = objUrl;
-            player.style.display = 'block';
-            $('recPreviewShell').style.display = 'none';
-            $('recOutputCard').style.display = 'flex';
-            const mb = (state.recBlob.size / (1024 * 1024)).toFixed(2);
-            $('recOutputInfo').textContent = `${outDims.w}×${outDims.h} · ${fps}fps · ${mb} MB (WebM)`;
-            showToast('录屏已完成，可预览并保存');
-          }
-        };
-
-        recorder.start(250);
-        state.recStartTs = Date.now();
-        state.recPausedMs = 0;
-        state.recPauseStart = 0;
-        $('recLiveBadge').style.display = 'inline-flex';
+        $('btnStartRecord').disabled = true;
+        const res = await execCmd('screenshots.startRecording', payload);
+        if (!res || !res.ok) {
+          throw new Error((res && res.error) || 'Rust 录屏启动失败');
+        }
         $('recOutputCard').style.display = 'none';
-        $('btnStartRecord').style.display = 'none';
-        $('btnPauseRecord').style.display = 'inline-flex';
-        $('btnPauseRecord').textContent = '暂停';
-        $('btnStopRecord').style.display = 'inline-flex';
-
-        state.recTimerId = setInterval(() => {
-          if (!state.recMediaRecorder) return;
-          const pausedDelta = state.recPauseStart ? Date.now() - state.recPauseStart : 0;
-          $('recTimerText').textContent = formatElapsed(Date.now() - state.recStartTs - state.recPausedMs - pausedDelta);
-        }, 300);
-        drawFrame();
-        showToast(`开始录屏 (${outDims.w}×${outDims.h} @ ${fps}fps)`);
+        updateRecControlsUi(true, false);
+        startRecordingPoller();
+        showToast(`Rust 原生录屏已开始 (${res.width}×${res.height} @ ${res.fps}fps)`);
       } catch (e) {
         showToast('启动录屏失败: ' + (e.message || e));
+      } finally {
+        $('btnStartRecord').disabled = false;
       }
     }
 
     $('btnStartRecord').addEventListener('click', startScreenRecording);
-    $('btnPauseRecord').addEventListener('click', () => {
-      const r = state.recMediaRecorder;
-      if (!r) return;
-      if (r.state === 'recording') {
-        r.pause();
-        state.recPauseStart = Date.now();
-        $('btnPauseRecord').textContent = '继续';
-      } else if (r.state === 'paused') {
-        r.resume();
-        if (state.recPauseStart) {
-          state.recPausedMs += Date.now() - state.recPauseStart;
-          state.recPauseStart = 0;
-        }
-        $('btnPauseRecord').textContent = '暂停';
+    $('btnPauseRecord').addEventListener('click', async () => {
+      if (!state.recNativeActive) return;
+      if (!state.recNativePaused) {
+        await execCmd('screenshots.pauseRecording').catch(() => {});
+        updateRecControlsUi(true, true);
+        showToast('录屏已暂停');
+      } else {
+        await execCmd('screenshots.resumeRecording').catch(() => {});
+        updateRecControlsUi(true, false);
+        showToast('录屏已继续');
       }
     });
-    $('btnStopRecord').addEventListener('click', () => {
-      if (state.recMediaRecorder && state.recMediaRecorder.state !== 'inactive') {
-        state.recMediaRecorder.stop();
+    $('btnStopRecord').addEventListener('click', async () => {
+      if (!state.recNativeActive) return;
+      try {
+        stopRecordingPoller();
+        const res = await execCmd('screenshots.stopRecording');
+        updateRecControlsUi(false, false);
+        if (res && res.ok) {
+          state.recOutputFilePath = res.filePath || '';
+          const mb = ((res.fileSizeBytes || 0) / (1024 * 1024)).toFixed(2);
+          const sec = ((res.durationMs || 0) / 1000).toFixed(1);
+          $('recOutputInfo').textContent = `${res.width}×${res.height} · ${res.frameCount} 帧 · ${sec}s · ${mb} MB (MJPEG AVI)
+${state.recOutputFilePath}`;
+          $('recOutputCard').style.display = 'flex';
+          showToast('录屏已保存完成，可直接播放或另存');
+        } else {
+          showToast('停止录屏异常: ' + ((res && res.error) || '未知错误'));
+        }
+      } catch (e) {
+        updateRecControlsUi(false, false);
+        showToast('停止录屏失败: ' + (e.message || e));
       }
     });
 
     $('btnSaveVideo').addEventListener('click', async () => {
-      if (!state.recBlob) return;
-      const defaultName = `recording-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.webm`;
+      if (!state.recOutputFilePath) return;
       try {
-        if (obox && obox.window && obox.window.showSaveDialog && obox.env && obox.env.saveBase64File) {
-          const picked = await obox.window.showSaveDialog({
-            title: '保存录屏视频',
-            defaultPath: defaultName,
-            filters: [{ name: 'WebM Video', extensions: ['webm'] }],
-          });
-          if (!picked) return;
-          const reader = new FileReader();
-          const dataUrl = await new Promise((resolve, reject) => {
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.onerror = () => reject(new Error('读取视频数据失败'));
-            reader.readAsDataURL(state.recBlob);
-          });
-          const res = await obox.env.saveBase64File(picked, dataUrl);
-          if (res && res.ok) {
-            showToast('视频已保存到 ' + picked);
-            return;
-          }
+        const res = await execCmd('screenshots.exportRecording', { filePath: state.recOutputFilePath });
+        if (res && res.ok && res.filePath) {
+          showToast('视频已另存为 ' + res.filePath);
         }
       } catch (e) {
-        console.warn('Native video save fallback:', e);
+        showToast('另存视频失败: ' + (e.message || e));
       }
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(state.recBlob);
-      a.download = defaultName;
-      a.click();
-      showToast('已导出 ' + defaultName);
     });
+
+    if ($('btnOpenVideoFile')) {
+      $('btnOpenVideoFile').addEventListener('click', async () => {
+        if (!state.recOutputFilePath) return;
+        if (obox && obox.env && obox.env.openPath) {
+          await obox.env.openPath(state.recOutputFilePath);
+        }
+      });
+    }
+    if ($('btnRevealVideoFile')) {
+      $('btnRevealVideoFile').addEventListener('click', async () => {
+        if (!state.recOutputFilePath) return;
+        if (obox && obox.env && obox.env.showItemInFolder) {
+          await obox.env.showItemInFolder(state.recOutputFilePath);
+        }
+      });
+    }
 
     // ==================== TAB 4: AI OCR TRANSLATE ====================
     async function refreshAiConfig() {
@@ -2377,7 +2470,7 @@
         let res = null;
         try {
           res = await execCmd('screenshots.aiTranslate', {
-            image: state.ocrImageUrl,
+            imageDataUrl: state.ocrImageUrl,
             targetLang,
             promptHint,
           });
@@ -2561,27 +2654,63 @@
 
     $('btnReloadHistory').addEventListener('click', loadHistory);
 
-    // ==================== PENDING ACTION HANDLER (GLOBAL HOTKEY / TRAY) ====================
+    // ==================== PENDING ACTION HANDLER (GLOBAL HOTKEY / TRAY / OVERLAY) ====================
     async function checkPendingAction() {
       try {
         const res = await execCmd('screenshots.takePendingAction');
-        const action = res && res.action;
-        if (!action) return;
-        if (action === 'capture') {
-          await triggerCaptureNow();
+        const pending = (res && res.pending) || (res && res.action ? { action: res.action } : null);
+        if (!pending || !pending.action) {
+          // Also check if a native recording is already running in background
+          const recSt = await execCmd('screenshots.recordingStatus').catch(() => null);
+          if (recSt && recSt.recording && !state.recNativeActive) {
+            switchTab('record');
+            updateRecControlsUi(true, Boolean(recSt.paused));
+            startRecordingPoller();
+          }
+          return;
+        }
+        const action = pending.action;
+        if (action === 'annotate' && pending.dataUrl) {
+          switchTab('capture');
+          await loadRawImageIntoCrop(pending.dataUrl, true);
+          showToast(`已截取 ${pending.width || ''}×${pending.height || ''}，进入标注模式`);
+        } else if (action === 'capture') {
+          await triggerOverlayCapture();
         } else if (action === 'scroll') {
           switchTab('scroll');
+          if (pending.selection) state.scrollSelection = pending.selection;
+          if (pending.dataUrl) {
+            state.scrollFrames = [{
+              dataUrl: pending.dataUrl,
+              width: pending.width || 0,
+              height: pending.height || 0,
+            }];
+            renderScrollFilmstrip();
+            showToast('已锁定滚动区域并捕获首帧，滚动页面后继续添加帧');
+          }
+        } else if (action === 'recording-active') {
+          switchTab('record');
+          if (pending.selection) {
+            state.recSelection = pending.selection;
+            setRecMode('region');
+          }
+          updateRecControlsUi(true, false);
+          startRecordingPoller();
+          showToast('Rust 原生录屏正在进行中');
         } else if (action === 'record-screen') {
           switchTab('record');
           setRecMode('full');
           await refreshRecordPreview();
         } else if (action === 'record-region') {
           switchTab('record');
-          setRecMode('region');
-          await refreshRecordPreview();
+          await pickRecordRegionWithOverlay();
         } else if (action === 'ocr') {
           switchTab('ocr');
           await refreshAiConfig();
+          if (pending.dataUrl) {
+            setOcrSourceImage(pending.dataUrl, `蒙版选区截图 (${pending.width || ''}×${pending.height || ''})`);
+            await runAiOcrTranslate();
+          }
         }
       } catch {}
     }

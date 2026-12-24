@@ -22,7 +22,7 @@
         "icon": "Scissors",
         "entry": "ui/index.html",
         "defaultLaunchMode": "window",
-        "defaultSize": { "width": 1160, "height": 760 }
+        "defaultSize": { "width": 1180, "height": 780 }
       }
     ],
     "commands": [
@@ -32,14 +32,22 @@
       { "command": "screenshots.recordScreen", "title": "%cmd.recordScreen%", "icon": "Video", "category": "Screenshots" },
       { "command": "screenshots.recordRegion", "title": "%cmd.recordRegion%", "icon": "Crop", "category": "Screenshots" },
       { "command": "screenshots.ocrTranslate", "title": "%cmd.ocrTranslate%", "icon": "Languages", "category": "Screenshots" },
-      { "command": "screenshots.stitchFrames", "title": "%cmd.stitchFrames%", "category": "Screenshots" },
-      { "command": "screenshots.aiTranslate", "title": "%cmd.aiTranslate%", "category": "Screenshots" },
-      { "command": "screenshots.getConfig", "title": "%cmd.getConfig%", "category": "Screenshots" },
-      { "command": "screenshots.saveConfig", "title": "%cmd.saveConfig%", "category": "Screenshots" },
-      { "command": "screenshots.getHistory", "title": "%cmd.getHistory%", "category": "Screenshots" },
-      { "command": "screenshots.saveHistory", "title": "%cmd.saveHistory%", "category": "Screenshots" },
-      { "command": "screenshots.deleteHistory", "title": "%cmd.deleteHistory%", "category": "Screenshots" },
-      { "command": "screenshots.takePendingAction", "title": "%cmd.takePendingAction%", "category": "Screenshots" }
+      { "command": "screenshots.listMonitors", "title": "%cmd.listMonitors%", "icon": "Monitor", "category": "Screenshots" },
+      { "command": "screenshots.captureRegion", "title": "%cmd.captureRegion%", "icon": "Camera", "category": "Screenshots" },
+      { "command": "screenshots.startRecording", "title": "%cmd.startRecording%", "icon": "Video", "category": "Screenshots" },
+      { "command": "screenshots.pauseRecording", "title": "%cmd.pauseRecording%", "icon": "Pause", "category": "Screenshots" },
+      { "command": "screenshots.resumeRecording", "title": "%cmd.resumeRecording%", "icon": "Play", "category": "Screenshots" },
+      { "command": "screenshots.stopRecording", "title": "%cmd.stopRecording%", "icon": "Square", "category": "Screenshots" },
+      { "command": "screenshots.recordingStatus", "title": "%cmd.recordingStatus%", "icon": "Activity", "category": "Screenshots" },
+      { "command": "screenshots.exportRecording", "title": "%cmd.exportRecording%", "icon": "Download", "category": "Screenshots" },
+      { "command": "screenshots.stitchFrames", "title": "%cmd.stitchFrames%", "icon": "ScrollText", "category": "Screenshots" },
+      { "command": "screenshots.aiTranslate", "title": "%cmd.aiTranslate%", "icon": "Languages", "category": "Screenshots" },
+      { "command": "screenshots.getConfig", "title": "%cmd.getConfig%", "icon": "Settings", "category": "Screenshots" },
+      { "command": "screenshots.saveConfig", "title": "%cmd.saveConfig%", "icon": "Settings", "category": "Screenshots" },
+      { "command": "screenshots.getHistory", "title": "%cmd.getHistory%", "icon": "History", "category": "Screenshots" },
+      { "command": "screenshots.saveHistory", "title": "%cmd.saveHistory%", "icon": "History", "category": "Screenshots" },
+      { "command": "screenshots.deleteHistory", "title": "%cmd.deleteHistory%", "icon": "Trash2", "category": "Screenshots" },
+      { "command": "screenshots.takePendingAction", "title": "%cmd.takePendingAction%", "icon": "Scissors", "category": "Screenshots" }
     ],
     "keybindings": [
       {
@@ -77,45 +85,47 @@
     ],
     "trayMenus": [
       {
-        "id": "screenshots.tray.capture",
-        "label": "%tray.capture%",
-        "icon": "Camera",
-        "shortcut": "Ctrl+Shift+A",
-        "command": "screenshots.capture",
+        "id": "screenshots.tray.bar",
+        "label": "%ext.name%",
         "order": 20,
-        "separatorBefore": true
-      },
-      {
-        "id": "screenshots.tray.scroll",
-        "label": "%tray.scroll%",
-        "icon": "ScrollText",
-        "shortcut": "Ctrl+Shift+S",
-        "command": "screenshots.scrollCapture",
-        "order": 21
-      },
-      {
-        "id": "screenshots.tray.record",
-        "label": "%tray.record%",
-        "icon": "Video",
-        "shortcut": "Ctrl+Shift+R",
-        "command": "screenshots.recordRegion",
-        "order": 22
-      },
-      {
-        "id": "screenshots.tray.ocr",
-        "label": "%tray.ocr%",
-        "icon": "Languages",
-        "shortcut": "Ctrl+Shift+T",
-        "command": "screenshots.ocrTranslate",
-        "order": 23
-      },
-      {
-        "id": "screenshots.tray.open",
-        "label": "%tray.open%",
-        "icon": "Scissors",
-        "command": "screenshots.open",
-        "order": 24,
-        "separatorAfter": true
+        "separatorBefore": true,
+        "separatorAfter": true,
+        "actions": [
+          {
+            "id": "screenshots.tray.capture",
+            "label": "%tray.capture%",
+            "icon": "Camera",
+            "shortcut": "Ctrl+Shift+A",
+            "command": "screenshots.capture"
+          },
+          {
+            "id": "screenshots.tray.scroll",
+            "label": "%tray.scroll%",
+            "icon": "ScrollText",
+            "shortcut": "Ctrl+Shift+S",
+            "command": "screenshots.scrollCapture"
+          },
+          {
+            "id": "screenshots.tray.record",
+            "label": "%tray.record%",
+            "icon": "Video",
+            "shortcut": "Ctrl+Shift+R",
+            "command": "screenshots.recordRegion"
+          },
+          {
+            "id": "screenshots.tray.ocr",
+            "label": "%tray.ocr%",
+            "icon": "Languages",
+            "shortcut": "Ctrl+Shift+T",
+            "command": "screenshots.ocrTranslate"
+          },
+          {
+            "id": "screenshots.tray.open",
+            "label": "%tray.open%",
+            "icon": "Scissors",
+            "command": "screenshots.open"
+          }
+        ]
       }
     ]
   }
