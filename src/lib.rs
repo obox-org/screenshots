@@ -1457,7 +1457,7 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             "selection": sel,
             "recording": started
         }));
-        let _ = obox.apps.open_app(APP_ID);
+        obox.apps.open(APP_ID, Some("window"));
         return Ok(started);
     }
 
@@ -1571,7 +1571,7 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
                 "height": frame.height,
                 "selection": sel
             }));
-            let _ = obox.apps.open_app(APP_ID);
+            obox.apps.open(APP_ID, Some("window"));
             Ok(json!({
                 "ok": true,
                 "action": "ocr",
@@ -1587,7 +1587,7 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
                 "height": frame.height,
                 "selection": sel
             }));
-            let _ = obox.apps.open_app(APP_ID);
+            obox.apps.open(APP_ID, Some("window"));
             Ok(json!({
                 "ok": true,
                 "action": "scroll",
@@ -1611,7 +1611,7 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
                 "height": frame.height,
                 "selection": sel
             }));
-            let _ = obox.apps.open_app(APP_ID);
+            obox.apps.open(APP_ID, Some("window"));
             Ok(json!({
                 "ok": true,
                 "action": "annotate",
@@ -1778,7 +1778,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
     {
         let apps = obox.apps.clone();
         let d = obox.commands.register_command("screenshots.open", move |_| {
-            let _ = apps.open_app(APP_ID);
+            apps.open(APP_ID, Some("window"));
             Ok(json!({ "ok": true, "opened": APP_ID }))
         });
         ctx.subscriptions.push(d);
@@ -1845,7 +1845,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     "action": "recording-active",
                     "recording": started
                 }));
-                let _ = obox_c.apps.open_app(APP_ID);
+                obox_c.apps.open(APP_ID, Some("window"));
                 Ok(started)
             });
         ctx.subscriptions.push(d);
