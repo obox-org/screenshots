@@ -656,6 +656,57 @@ fn decode_png_data_url(data_url: &str) -> Result<RgbaFrame, String> {
     })
 }
 
+fn composite_rgba_over(dst: &mut RgbaFrame, overlay: &RgbaFrame) {
+    if dst.width == 0 || dst.height == 0 || overlay.width == 0 || overlay.height == 0 {
+        return;
+    }
+    let dw = dst.width as usize;
+    let dh = dst.height as usize;
+    let ow = overlay.width as usize;
+    let oh = overlay.height as usize;
+    if dst.rgba.len() < dw * dh * 4 || overlay.rgba.len() < ow * oh * 4 {
+        return;
+    }
+    let same_size = dw == ow && dh == oh;
+    for y in 0..dh {
+        let oy = if same_size {
+            y
+        } else {
+            ((y as u64) * (oh as u64) / (dh as u64)).min((oh - 1) as u64) as usize
+        };
+        let dst_row = y * dw * 4;
+        let ov_row = oy * ow * 4;
+        for x in 0..dw {
+            let ox = if same_size {
+                x
+            } else {
+                ((x as u64) * (ow as u64) / (dw as u64)).min((ow - 1) as u64) as usize
+            };
+            let s_idx = ov_row + ox * 4;
+            let sa = overlay.rgba[s_idx + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let d_idx = dst_row + x * 4;
+            if sa == 255 {
+                dst.rgba[d_idx] = overlay.rgba[s_idx];
+                dst.rgba[d_idx + 1] = overlay.rgba[s_idx + 1];
+                dst.rgba[d_idx + 2] = overlay.rgba[s_idx + 2];
+                dst.rgba[d_idx + 3] = 255;
+            } else {
+                let inv_a = 255 - sa;
+                for c in 0..3 {
+                    let s = overlay.rgba[s_idx + c] as u32;
+                    let d = dst.rgba[d_idx + c] as u32;
+                    dst.rgba[d_idx + c] = ((s * sa + d * inv_a + 127) / 255) as u8;
+                }
+                let da = dst.rgba[d_idx + 3] as u32;
+                dst.rgba[d_idx + 3] = (sa + (da * inv_a + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
 fn detect_vertical_overlap(top: &RgbaFrame, bottom: &RgbaFrame, max_overlap_ratio: f64) -> u32 {
     let w = top.width.min(bottom.width) as usize;
     let min_h = top.height.min(bottom.height) as usize;
@@ -1462,7 +1513,16 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
     }
 
     // Native Rust multi-monitor capture of the exact selected region
-    let frame = capture_spec_rgba(&spec)?;
+    let mut frame = capture_spec_rgba(&spec)?;
+    if let Some(overlay_url) = sel
+        .get("overlayDataUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(ov_frame) = decode_png_data_url(overlay_url) {
+            composite_rgba_over(&mut frame, &ov_frame);
+        }
+    }
     let png_bytes = encode_png_bytes(frame.width, frame.height, &frame.rgba)?;
     let data_url = format!(
         "data:image/png;base64,{}",

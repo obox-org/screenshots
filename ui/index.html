@@ -559,15 +559,21 @@
 
         <!-- PixPin Floating Annotation Dock -->
         <div class="pixpin-dock" id="annotDock" style="display:none;">
-          <button class="btn active-tool" data-tool="rect" title="矩形">矩形</button>
-          <button class="btn" data-tool="ellipse" title="椭圆">椭圆</button>
+          <button class="btn active-tool" data-tool="rect" title="矩形 (按住 Shift 正方形)">矩形</button>
+          <button class="btn" data-tool="roundRect" title="圆弧矩形 (圆角矩形)">圆弧矩形</button>
+          <button class="btn" data-tool="ellipse" title="圆形 / 椭圆 (按住 Shift 正圆)">圆形</button>
           <button class="btn" data-tool="arrow" title="箭头">箭头</button>
+          <button class="btn" data-tool="line" title="直线">直线</button>
           <button class="btn" data-tool="pen" title="画笔">画笔</button>
           <button class="btn" data-tool="highlighter" title="荧光笔">荧光笔</button>
           <button class="btn" data-tool="mosaic" title="马赛克打码">马赛克</button>
-          <button class="btn" data-tool="step" title="数字序号 (1,2,3...)">序号</button>
-          <button class="btn" data-tool="text" title="文字标注">文字</button>
-          <button class="btn" data-tool="select" title="拖动已绘制标注">移动</button>
+          <button class="btn" data-tool="step" title="标数字（自动从1递增，可手输新文本，双击圆圈可改字）">标数字</button>
+          <span id="stepBadgeControl" style="display:none; align-items:center; gap:4px; padding:0 4px;">
+            <input type="text" id="stepValueInput" value="1" maxlength="12" title="自动从1累加，也可手输任意数字或文本" style="width:54px; height:26px; text-align:center; font-weight:600; padding:0 4px;" />
+            <button class="btn" id="btnStepReset" title="重置标号为 1" style="padding:0 6px; height:26px;">重置1</button>
+          </span>
+          <button class="btn" data-tool="text" title="文本标注（点击输入，双击可修改）">文本</button>
+          <button class="btn" data-tool="select" title="拖动已绘制标注（双击文字/圆圈可编辑）">移动</button>
           <div class="divider-v"></div>
           <div id="colorSwatches" style="display:flex; align-items:center; gap:5px;"></div>
           <select id="strokeWidthSelect" title="线条粗细" style="width:66px;">
@@ -929,10 +935,12 @@
       annotations: [],
       redoStack: [],
       stepCounter: 1,
+      stepLabel: "1",
       drawing: null,
       dragAnnotIdx: -1,
       dragAnnotStart: null,
       pendingTextPos: null,
+      editingAnnotIdx: -1,
       // Scroll capture
       scrollFrames: [],
       scrollAutoTimer: null,
@@ -1181,14 +1189,40 @@
     }
     initColorSwatches();
 
+    function syncStepLabelUi(val) {
+      const next = String(val ?? "1");
+      state.stepLabel = next;
+      const inp = $('stepValueInput');
+      if (inp && inp.value !== next) inp.value = next;
+    }
+
+    function advanceStepLabel(raw) {
+      const trimmed = String(raw || "").trim();
+      if (/^\d+$/.test(trimmed)) return String(Number(trimmed) + 1);
+      if (/^[A-Y]$/.test(trimmed) || /^[a-y]$/.test(trimmed)) {
+        return String.fromCharCode(trimmed.charCodeAt(0) + 1);
+      }
+      return trimmed || "1";
+    }
+
     document.querySelectorAll('#annotDock [data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.tool = btn.dataset.tool;
         document.querySelectorAll('#annotDock [data-tool]').forEach((b) => {
           b.classList.toggle('active-tool', b === btn);
         });
+        const stepCtrl = $('stepBadgeControl');
+        if (stepCtrl) stepCtrl.style.display = state.tool === 'step' ? 'inline-flex' : 'none';
         capCanvas.style.cursor = state.tool === 'select' ? 'move' : state.tool === 'text' ? 'text' : 'crosshair';
       });
+    });
+
+    $('stepValueInput').addEventListener('input', (e) => {
+      state.stepLabel = e.target.value;
+    });
+    $('btnStepReset').addEventListener('click', () => {
+      state.stepCounter = 1;
+      syncStepLabelUi("1");
     });
 
     $('strokeWidthSelect').addEventListener('change', (e) => {
@@ -1218,6 +1252,7 @@
       state.annotations = [];
       state.redoStack = [];
       state.stepCounter = 1;
+      syncStepLabelUi("1");
 
       if (enterAnnotateDirectly) {
         confirmCrop();
@@ -1298,6 +1333,7 @@
       state.annotations = [];
       state.redoStack = [];
       state.stepCounter = 1;
+      syncStepLabelUi("1");
 
       capCanvas.width = sw;
       capCanvas.height = sh;
@@ -1352,17 +1388,61 @@
       }
     }
 
+    function drawRoundedRectPath(ctx, x, y, w, h, radius) {
+      const rx = w < 0 ? x + w : x;
+      const ry = h < 0 ? y + h : y;
+      const rw = Math.abs(w);
+      const rh = Math.abs(h);
+      const r = Math.max(0, Math.min(radius, rw / 2, rh / 2));
+      ctx.beginPath();
+      ctx.moveTo(rx + r, ry);
+      ctx.lineTo(rx + rw - r, ry);
+      ctx.quadraticCurveTo(rx + rw, ry, rx + rw, ry + r);
+      ctx.lineTo(rx + rw, ry + rh - r);
+      ctx.quadraticCurveTo(rx + rw, ry + rh, rx + rw - r, ry + rh);
+      ctx.lineTo(rx + r, ry + rh);
+      ctx.quadraticCurveTo(rx, ry + rh, rx, ry + rh - r);
+      ctx.lineTo(rx, ry + r);
+      ctx.quadraticCurveTo(rx, ry, rx + r, ry);
+      ctx.closePath();
+    }
+
+    function stepBadgeMetrics(ctx, a) {
+      const label = String(a.label != null ? a.label : a.num != null ? a.num : "1");
+      const radius = Math.max(14, a.width * 3.2);
+      const fontSize = Math.round(radius * 1.08);
+      ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`;
+      const textW = ctx.measureText(label).width;
+      const diameter = radius * 2;
+      const pillW = textW > radius * 1.32 ? Math.ceil(textW + radius * 1.15) : diameter;
+      return { label, radius, fontSize, pillW, pillH: diameter };
+    }
+
     function drawSingleAnnotation(ctx, baseCanvas, a) {
       ctx.save();
       if (a.type === 'rect') {
         ctx.strokeStyle = a.color;
         ctx.lineWidth = a.width;
         ctx.strokeRect(a.x, a.y, a.w, a.h);
+      } else if (a.type === 'roundRect') {
+        ctx.strokeStyle = a.color;
+        ctx.lineWidth = a.width;
+        const r = Math.min(22, Math.max(8, Math.min(Math.abs(a.w), Math.abs(a.h)) * 0.22));
+        drawRoundedRectPath(ctx, a.x, a.y, a.w, a.h, r);
+        ctx.stroke();
       } else if (a.type === 'ellipse') {
         ctx.strokeStyle = a.color;
         ctx.lineWidth = a.width;
         ctx.beginPath();
         ctx.ellipse(a.x + a.w / 2, a.y + a.h / 2, Math.abs(a.w / 2), Math.abs(a.h / 2), 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (a.type === 'line') {
+        ctx.strokeStyle = a.color;
+        ctx.lineWidth = a.width;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(a.x1, a.y1);
+        ctx.lineTo(a.x2, a.y2);
         ctx.stroke();
       } else if (a.type === 'arrow') {
         drawArrow(ctx, a.x1, a.y1, a.x2, a.y2, a.width, a.color);
@@ -1383,19 +1463,29 @@
       } else if (a.type === 'mosaic') {
         applyMosaicRect(ctx, baseCanvas, a.x, a.y, a.w, a.h, Math.max(8, a.width * 3));
       } else if (a.type === 'step') {
-        const radius = Math.max(13, a.width * 3.2);
+        const { label, radius, fontSize, pillW, pillH } = stepBadgeMetrics(ctx, a);
+        const isLight = String(a.color).toLowerCase() === '#ffffff' || String(a.color).toLowerCase() === '#facc15';
         ctx.fillStyle = a.color;
-        ctx.beginPath();
-        ctx.arc(a.x, a.y, radius, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.shadowColor = 'rgba(0,0,0,0.32)';
+        ctx.shadowBlur = 5;
+        ctx.shadowOffsetY = 1.5;
+        if (pillW <= pillH + 0.5) {
+          ctx.beginPath();
+          ctx.arc(a.x, a.y, radius, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          drawRoundedRectPath(ctx, a.x - pillW / 2, a.y - radius, pillW, pillH, radius);
+          ctx.fill();
+        }
+        ctx.shadowColor = 'transparent';
         ctx.lineWidth = 2;
-        ctx.strokeStyle = '#ffffff';
+        ctx.strokeStyle = isLight ? '#111827' : '#ffffff';
         ctx.stroke();
-        ctx.fillStyle = a.color === '#ffffff' ? '#111827' : '#ffffff';
-        ctx.font = `700 ${Math.round(radius * 1.15)}px sans-serif`;
+        ctx.fillStyle = isLight ? '#111827' : '#ffffff';
+        ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(String(a.num), a.x, a.y + 1);
+        ctx.fillText(label, a.x, a.y + 0.5);
       } else if (a.type === 'text') {
         const fontSize = Math.max(16, a.width * 5);
         ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
@@ -1423,20 +1513,21 @@
     function hitTestAnnotation(pt) {
       for (let i = state.annotations.length - 1; i >= 0; i--) {
         const a = state.annotations[i];
-        if (a.type === 'rect' || a.type === 'ellipse' || a.type === 'mosaic') {
+        if (a.type === 'rect' || a.type === 'roundRect' || a.type === 'ellipse' || a.type === 'mosaic') {
           const minX = Math.min(a.x, a.x + a.w) - 10;
           const maxX = Math.max(a.x, a.x + a.w) + 10;
           const minY = Math.min(a.y, a.y + a.h) - 10;
           const maxY = Math.max(a.y, a.y + a.h) + 10;
           if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) return i;
-        } else if (a.type === 'arrow') {
+        } else if (a.type === 'arrow' || a.type === 'line') {
           const minX = Math.min(a.x1, a.x2) - 12;
           const maxX = Math.max(a.x1, a.x2) + 12;
           const minY = Math.min(a.y1, a.y2) - 12;
           const maxY = Math.max(a.y1, a.y2) + 12;
           if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) return i;
         } else if (a.type === 'step') {
-          if (Math.hypot(pt.x - a.x, pt.y - a.y) <= 24) return i;
+          const m = stepBadgeMetrics(capCtx, a);
+          if (Math.abs(pt.x - a.x) <= m.pillW / 2 + 8 && Math.abs(pt.y - a.y) <= m.radius + 8) return i;
         } else if (a.type === 'text') {
           if (pt.x >= a.x - 10 && pt.x <= a.x + Math.max(80, a.text.length * 16) && pt.y >= a.y - 34 && pt.y <= a.y + 12) return i;
         }
@@ -1445,10 +1536,10 @@
     }
 
     function translateAnnotation(a, dx, dy) {
-      if (a.type === 'rect' || a.type === 'ellipse' || a.type === 'mosaic' || a.type === 'step' || a.type === 'text') {
+      if (a.type === 'rect' || a.type === 'roundRect' || a.type === 'ellipse' || a.type === 'mosaic' || a.type === 'step' || a.type === 'text') {
         a.x += dx;
         a.y += dy;
-      } else if (a.type === 'arrow') {
+      } else if (a.type === 'arrow' || a.type === 'line') {
         a.x1 += dx; a.y1 += dy; a.x2 += dx; a.y2 += dy;
       } else if (a.points) {
         for (const p of a.points) { p.x += dx; p.y += dy; }
@@ -1523,24 +1614,29 @@
           return;
         }
         if (state.tool === 'step') {
+          const inpVal = ($('stepValueInput')?.value || state.stepLabel || String(state.stepCounter)).trim() || "1";
           state.annotations.push({
             type: 'step',
             x: pt.x,
             y: pt.y,
             num: state.stepCounter++,
+            label: inpVal,
             color: state.color,
             width: state.strokeWidth,
           });
+          syncStepLabelUi(advanceStepLabel(inpVal));
           state.redoStack = [];
           renderAnnotations();
           return;
         }
         if (state.tool === 'text') {
+          state.editingAnnotIdx = -1;
           state.pendingTextPos = pt;
           const pop = $('textPopover');
           pop.style.display = 'flex';
           pop.style.left = Math.min(window.innerWidth - 330, Math.max(10, ev.clientX)) + 'px';
           pop.style.top = Math.min(window.innerHeight - 60, Math.max(10, ev.clientY)) + 'px';
+          $('textInputField').placeholder = '输入文字标注，回车确认';
           $('textInputField').value = '';
           $('textInputField').focus();
           return;
@@ -1550,10 +1646,10 @@
             kind: 'annot',
             annot: { type: state.tool, points: [pt], color: state.color, width: state.strokeWidth },
           };
-        } else if (state.tool === 'arrow') {
+        } else if (state.tool === 'arrow' || state.tool === 'line') {
           state.drawing = {
             kind: 'annot',
-            annot: { type: 'arrow', x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y, color: state.color, width: state.strokeWidth },
+            annot: { type: state.tool, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y, color: state.color, width: state.strokeWidth },
           };
         } else {
           state.drawing = {
@@ -1592,11 +1688,27 @@
           const a = state.drawing.annot;
           if (a.type === 'pen' || a.type === 'highlighter') {
             a.points.push(pt);
-          } else if (a.type === 'arrow') {
-            a.x2 = pt.x; a.y2 = pt.y;
+          } else if (a.type === 'arrow' || a.type === 'line') {
+            if (ev.shiftKey) {
+              const dx = pt.x - a.x1;
+              const dy = pt.y - a.y1;
+              const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+              const dist = Math.hypot(dx, dy);
+              a.x2 = a.x1 + Math.cos(angle) * dist;
+              a.y2 = a.y1 + Math.sin(angle) * dist;
+            } else {
+              a.x2 = pt.x; a.y2 = pt.y;
+            }
           } else {
-            a.w = pt.x - a.x;
-            a.h = pt.y - a.y;
+            let w = pt.x - a.x;
+            let h = pt.y - a.y;
+            if (ev.shiftKey && (a.type === 'rect' || a.type === 'roundRect' || a.type === 'ellipse')) {
+              const side = Math.max(Math.abs(w), Math.abs(h));
+              w = Math.sign(w || 1) * side;
+              h = Math.sign(h || 1) * side;
+            }
+            a.w = w;
+            a.h = h;
           }
           renderAnnotations(a);
         }
@@ -1624,8 +1736,8 @@
         state.drawing = null;
         const valid =
           (a.points && a.points.length > 1) ||
-          (a.type === 'arrow' && Math.hypot(a.x2 - a.x1, a.y2 - a.y1) > 4) ||
-          ((a.type === 'rect' || a.type === 'ellipse' || a.type === 'mosaic') && (Math.abs(a.w) > 3 || Math.abs(a.h) > 3));
+          ((a.type === 'arrow' || a.type === 'line') && Math.hypot(a.x2 - a.x1, a.y2 - a.y1) > 4) ||
+          ((a.type === 'rect' || a.type === 'roundRect' || a.type === 'ellipse' || a.type === 'mosaic') && (Math.abs(a.w) > 3 || Math.abs(a.h) > 3));
         if (valid) {
           state.annotations.push(a);
           state.redoStack = [];
@@ -1634,16 +1746,48 @@
       }
     });
 
-    capCanvas.addEventListener('dblclick', () => {
+    capCanvas.addEventListener('dblclick', (ev) => {
       if (state.stageMode === 'crop' && state.cropRect && state.cropRect.w >= 8 && state.cropRect.h >= 8) {
         confirmCrop();
+        return;
+      }
+      if (state.stageMode === 'annotate') {
+        const pt = canvasPoint(capCanvas, ev);
+        const idx = hitTestAnnotation(pt);
+        if (idx >= 0) {
+          const target = state.annotations[idx];
+          if (target.type === 'step' || target.type === 'text') {
+            state.editingAnnotIdx = idx;
+            state.pendingTextPos = null;
+            const pop = $('textPopover');
+            pop.style.display = 'flex';
+            pop.style.left = Math.min(window.innerWidth - 330, Math.max(10, ev.clientX)) + 'px';
+            pop.style.top = Math.min(window.innerHeight - 60, Math.max(10, ev.clientY)) + 'px';
+            const field = $('textInputField');
+            field.placeholder = target.type === 'step' ? '输入新的标号或文本' : '输入文字标注，回车确认';
+            field.value = target.type === 'step' ? String(target.label != null ? target.label : target.num) : (target.text || '');
+            field.focus();
+            field.select();
+          }
+        }
       }
     });
 
-    // Inline text popover
+    // Inline text / numbered-badge popover
     function commitTextAnnotation() {
       const val = $('textInputField').value.trim();
       $('textPopover').style.display = 'none';
+      if (state.editingAnnotIdx >= 0 && state.annotations[state.editingAnnotIdx]) {
+        if (val) {
+          const target = state.annotations[state.editingAnnotIdx];
+          if (target.type === 'step') target.label = val;
+          else if (target.type === 'text') target.text = val;
+          state.redoStack = [];
+          renderAnnotations();
+        }
+        state.editingAnnotIdx = -1;
+        return;
+      }
       if (val && state.pendingTextPos) {
         state.annotations.push({
           type: 'text',
@@ -1662,6 +1806,7 @@
     $('btnTextCancel').addEventListener('click', () => {
       $('textPopover').style.display = 'none';
       state.pendingTextPos = null;
+      state.editingAnnotIdx = -1;
     });
     $('textInputField').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); commitTextAnnotation(); }
@@ -1683,6 +1828,7 @@
       state.annotations = [];
       state.redoStack = [];
       state.stepCounter = 1;
+      syncStepLabelUi("1");
       renderAnnotations();
     });
     $('btnSelectAllCrop').addEventListener('click', () => {
