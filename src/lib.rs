@@ -1761,12 +1761,15 @@ fn mutate_masks<F>(obox: &OboxApi, f: F) -> Vec<MaskRegion>
 where
     F: FnOnce(&mut Vec<MaskRegion>),
 {
+    let mut cb = Some(f);
     let mut updated = Vec::new();
     let mut applied_to_active = false;
     if let Ok(guard) = recording_slot().lock() {
         if let Some(rec) = guard.as_ref() {
             if let Ok(mut masks) = rec.shared.masks.lock() {
-                f(&mut masks);
+                if let Some(func) = cb.take() {
+                    func(&mut masks);
+                }
                 updated = masks.clone();
                 applied_to_active = true;
             }
@@ -1779,7 +1782,9 @@ where
         if applied_to_active {
             *pre = updated.clone();
         } else {
-            f(&mut pre);
+            if let Some(func) = cb.take() {
+                func(&mut pre);
+            }
             updated = pre.clone();
         }
     }

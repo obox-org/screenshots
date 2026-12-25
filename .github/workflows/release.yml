@@ -25,14 +25,6 @@ jobs:
             os: windows-latest
             rust_target: aarch64-pc-windows-msvc
             bin_name: index.dll
-          - target: darwin-x64
-            os: macos-15
-            rust_target: x86_64-apple-darwin
-            bin_name: libindex.dylib
-          - target: darwin-arm64
-            os: macos-15
-            rust_target: aarch64-apple-darwin
-            bin_name: libindex.dylib
           - target: linux-x64
             os: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
