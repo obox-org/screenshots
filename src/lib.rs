@@ -2,7 +2,7 @@ use base64::Engine as _;
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
 use obox_ext_sdk::{
     obox_export_extension, AiChatRequest, ExtensionContext, FileDialogFilter,
-    KeybindingRegistration, OboxApi, OpenNewWindowOptions, SaveDialogOptions,
+    KeybindingRegistration, OboxApi, OpenDialogOptions, OpenNewWindowOptions, SaveDialogOptions,
     ShowNotificationOptions, TrayMenuActionItem, TrayMenuItemRegistration,
 };
 use serde_json::{json, Value};
@@ -25,6 +25,7 @@ const MAX_COMPOSITE_HEIGHT: u32 = 8_192;
 static PENDING_ACTION: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
 static STORAGE_DIR: OnceLock<Mutex<String>> = OnceLock::new();
 static RECORDING_SLOT: OnceLock<Mutex<Option<ActiveRecording>>> = OnceLock::new();
+static PRE_RECORDING_MASKS: OnceLock<Mutex<Vec<MaskRegion>>> = OnceLock::new();
 
 fn pending_action_slot() -> &'static Mutex<Option<Value>> {
     PENDING_ACTION.get_or_init(|| Mutex::new(None))
@@ -36,6 +37,10 @@ fn storage_dir_slot() -> &'static Mutex<String> {
 
 fn recording_slot() -> &'static Mutex<Option<ActiveRecording>> {
     RECORDING_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn pre_recording_masks_slot() -> &'static Mutex<Vec<MaskRegion>> {
+    PRE_RECORDING_MASKS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn set_pending_action(payload: Value) {
@@ -77,10 +82,27 @@ fn default_config() -> Value {
         "fps": 24,
         "bitrateMode": "high",
         "imageFormat": "png",
-        "jpegQuality": 0.92,
-        "ocrTargetLang": "简体中文",
+        "jpegQuality": 92,
+        "saveDirectory": "",
+        "recordingSaveDirectory": "",
+        "fileNamePrefix": "screenshot",
+        "defaultCaptureAction": "copy",
         "autoCopyOnCapture": false,
-        "scrollIntervalMs": 1500
+        "autoCopyOnSave": false,
+        "showNotification": true,
+        "defaultColor": "#ef4444",
+        "defaultStrokeWidth": 3,
+        "maskOpacity": 0.40,
+        "blurStrength": 14,
+        "mosaicBlockSize": 14,
+        "coverColor": "#0f172a",
+        "showRecordingBorder": true,
+        "scrollIntervalMs": 1800,
+        "scrollMaxOverlap": 0.72,
+        "ocrTargetLang": "简体中文",
+        "ocrCustomPrompt": "",
+        "ocrAutoCopy": false,
+        "historyLimit": 40
     })
 }
 
@@ -707,6 +729,318 @@ fn composite_rgba_over(dst: &mut RgbaFrame, overlay: &RgbaFrame) {
     }
 }
 
+#[derive(Clone)]
+struct MaskRegion {
+    id: String,
+    kind: String, // "blur" | "cover" | "mosaic"
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    color: String,
+    strength: u32,
+    label: String,
+    enabled: bool,
+}
+
+fn mask_to_json(m: &MaskRegion) -> Value {
+    json!({
+        "id": m.id,
+        "kind": m.kind,
+        "x": m.x,
+        "y": m.y,
+        "width": m.width,
+        "height": m.height,
+        "color": m.color,
+        "strength": m.strength,
+        "label": m.label,
+        "enabled": m.enabled
+    })
+}
+
+fn masks_to_json(masks: &[MaskRegion]) -> Vec<Value> {
+    masks.iter().map(mask_to_json).collect()
+}
+
+fn active_masks_to_overlay_json(masks: &[MaskRegion]) -> Vec<Value> {
+    masks.iter().filter(|m| m.enabled).map(mask_to_json).collect()
+}
+
+fn parse_mask_from_value(v: &Value, default_id: String) -> MaskRegion {
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or(default_id);
+    let raw_kind = v.get("kind").and_then(Value::as_str).unwrap_or("blur");
+    let kind = match raw_kind {
+        "cover" | "mosaic" | "blur" => raw_kind.to_string(),
+        _ => "blur".to_string(),
+    };
+    let x = v.get("x").and_then(Value::as_f64).unwrap_or(0.3).clamp(0.0, 0.98);
+    let y = v.get("y").and_then(Value::as_f64).unwrap_or(0.3).clamp(0.0, 0.98);
+    let width = v
+        .get("width")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.28)
+        .clamp(0.01, 1.0 - x);
+    let height = v
+        .get("height")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.18)
+        .clamp(0.01, 1.0 - y);
+    let color = v
+        .get("color")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("#0f172a")
+        .to_string();
+    let strength = v
+        .get("strength")
+        .and_then(Value::as_u64)
+        .unwrap_or(14)
+        .clamp(4, 36) as u32;
+    let default_label = match kind.as_str() {
+        "cover" => "遮挡",
+        "mosaic" => "马赛克",
+        _ => "模糊",
+    };
+    let label = v
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_label)
+        .to_string();
+    let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    MaskRegion {
+        id,
+        kind,
+        x,
+        y,
+        width,
+        height,
+        color,
+        strength,
+        label,
+        enabled,
+    }
+}
+
+fn parse_hex_rgb(hex: &str) -> [u8; 3] {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&clean[0..2], 16),
+            u8::from_str_radix(&clean[2..4], 16),
+            u8::from_str_radix(&clean[4..6], 16),
+        ) {
+            return [r, g, b];
+        }
+    }
+    [15, 23, 42]
+}
+
+fn apply_cover_rect(
+    frame: &mut RgbaFrame,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    rgb: [u8; 3],
+) {
+    let fw = frame.width as usize;
+    for py in y0..y1 {
+        let row = py * fw * 4;
+        for px in x0..x1 {
+            let idx = row + px * 4;
+            frame.rgba[idx] = rgb[0];
+            frame.rgba[idx + 1] = rgb[1];
+            frame.rgba[idx + 2] = rgb[2];
+            frame.rgba[idx + 3] = 255;
+        }
+    }
+}
+
+fn apply_mosaic_rect(
+    frame: &mut RgbaFrame,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    block: usize,
+) {
+    let fw = frame.width as usize;
+    let b = block.clamp(4, 48);
+    let mut py = y0;
+    while py < y1 {
+        let bh = (y1 - py).min(b);
+        let sy = (py + bh / 2).min(y1 - 1);
+        let mut px = x0;
+        while px < x1 {
+            let bw = (x1 - px).min(b);
+            let sx = (px + bw / 2).min(x1 - 1);
+            let s_idx = (sy * fw + sx) * 4;
+            let r = frame.rgba[s_idx];
+            let g = frame.rgba[s_idx + 1];
+            let bl = frame.rgba[s_idx + 2];
+            for yy in py..(py + bh) {
+                let row = yy * fw * 4;
+                for xx in px..(px + bw) {
+                    let idx = row + xx * 4;
+                    frame.rgba[idx] = r;
+                    frame.rgba[idx + 1] = g;
+                    frame.rgba[idx + 2] = bl;
+                }
+            }
+            px += b;
+        }
+        py += b;
+    }
+}
+
+fn apply_box_blur_rect(
+    frame: &mut RgbaFrame,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    radius: usize,
+) {
+    let fw = frame.width as usize;
+    let rw = x1.saturating_sub(x0);
+    let rh = y1.saturating_sub(y0);
+    if rw < 2 || rh < 2 || radius == 0 {
+        return;
+    }
+    let r = radius.clamp(1, 32);
+    let mut buf = vec![0u8; rw * rh * 3];
+    let mut tmp = vec![0u8; rw * rh * 3];
+    for py in 0..rh {
+        let src_row = (y0 + py) * fw * 4;
+        let dst_row = py * rw * 3;
+        for px in 0..rw {
+            let si = src_row + (x0 + px) * 4;
+            let di = dst_row + px * 3;
+            buf[di] = frame.rgba[si];
+            buf[di + 1] = frame.rgba[si + 1];
+            buf[di + 2] = frame.rgba[si + 2];
+        }
+    }
+    for _pass in 0..2 {
+        for py in 0..rh {
+            let row = py * rw * 3;
+            let mut sr: u32 = 0;
+            let mut sg: u32 = 0;
+            let mut sb: u32 = 0;
+            let mut cnt: u32 = 0;
+            let init_end = r.min(rw - 1);
+            for kx in 0..=init_end {
+                let idx = row + kx * 3;
+                sr += buf[idx] as u32;
+                sg += buf[idx + 1] as u32;
+                sb += buf[idx + 2] as u32;
+                cnt += 1;
+            }
+            for px in 0..rw {
+                let di = row + px * 3;
+                let div = cnt.max(1);
+                tmp[di] = (sr / div) as u8;
+                tmp[di + 1] = (sg / div) as u8;
+                tmp[di + 2] = (sb / div) as u8;
+                if px + r + 1 < rw {
+                    let add_idx = row + (px + r + 1) * 3;
+                    sr += buf[add_idx] as u32;
+                    sg += buf[add_idx + 1] as u32;
+                    sb += buf[add_idx + 2] as u32;
+                    cnt += 1;
+                }
+                if px >= r {
+                    let rem_idx = row + (px - r) * 3;
+                    sr -= buf[rem_idx] as u32;
+                    sg -= buf[rem_idx + 1] as u32;
+                    sb -= buf[rem_idx + 2] as u32;
+                    cnt -= 1;
+                }
+            }
+        }
+        for px in 0..rw {
+            let mut sr: u32 = 0;
+            let mut sg: u32 = 0;
+            let mut sb: u32 = 0;
+            let mut cnt: u32 = 0;
+            let init_end = r.min(rh - 1);
+            for ky in 0..=init_end {
+                let idx = (ky * rw + px) * 3;
+                sr += tmp[idx] as u32;
+                sg += tmp[idx + 1] as u32;
+                sb += tmp[idx + 2] as u32;
+                cnt += 1;
+            }
+            for py in 0..rh {
+                let di = (py * rw + px) * 3;
+                let div = cnt.max(1);
+                buf[di] = (sr / div) as u8;
+                buf[di + 1] = (sg / div) as u8;
+                buf[di + 2] = (sb / div) as u8;
+                if py + r + 1 < rh {
+                    let add_idx = ((py + r + 1) * rw + px) * 3;
+                    sr += tmp[add_idx] as u32;
+                    sg += tmp[add_idx + 1] as u32;
+                    sb += tmp[add_idx + 2] as u32;
+                    cnt += 1;
+                }
+                if py >= r {
+                    let rem_idx = ((py - r) * rw + px) * 3;
+                    sr -= tmp[rem_idx] as u32;
+                    sg -= tmp[rem_idx + 1] as u32;
+                    sb -= tmp[rem_idx + 2] as u32;
+                    cnt -= 1;
+                }
+            }
+        }
+    }
+    for py in 0..rh {
+        let dst_row = (y0 + py) * fw * 4;
+        let src_row = py * rw * 3;
+        for px in 0..rw {
+            let di = dst_row + (x0 + px) * 4;
+            let si = src_row + px * 3;
+            frame.rgba[di] = buf[si];
+            frame.rgba[di + 1] = buf[si + 1];
+            frame.rgba[di + 2] = buf[si + 2];
+        }
+    }
+}
+
+fn apply_masks_to_frame(frame: &mut RgbaFrame, masks: &[MaskRegion]) {
+    if masks.is_empty() || frame.width < 2 || frame.height < 2 {
+        return;
+    }
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    if frame.rgba.len() < fw * fh * 4 {
+        return;
+    }
+    for m in masks {
+        if !m.enabled {
+            continue;
+        }
+        let x0 = ((m.x.clamp(0.0, 1.0) * fw as f64).round() as usize).min(fw);
+        let y0 = ((m.y.clamp(0.0, 1.0) * fh as f64).round() as usize).min(fh);
+        let x1 = (((m.x + m.width).clamp(0.0, 1.0) * fw as f64).round() as usize).min(fw);
+        let y1 = (((m.y + m.height).clamp(0.0, 1.0) * fh as f64).round() as usize).min(fh);
+        if x1 <= x0 + 1 || y1 <= y0 + 1 {
+            continue;
+        }
+        match m.kind.as_str() {
+            "cover" => apply_cover_rect(frame, x0, y0, x1, y1, parse_hex_rgb(&m.color)),
+            "mosaic" => apply_mosaic_rect(frame, x0, y0, x1, y1, m.strength as usize),
+            _ => apply_box_blur_rect(frame, x0, y0, x1, y1, m.strength as usize),
+        }
+    }
+}
+
 fn detect_vertical_overlap(top: &RgbaFrame, bottom: &RgbaFrame, max_overlap_ratio: f64) -> u32 {
     let w = top.width.min(bottom.width) as usize;
     let min_h = top.height.min(bottom.height) as usize;
@@ -1044,6 +1378,7 @@ impl MjpegAviWriter {
 fn compute_recording_dimensions(src_w: u32, src_h: u32, resolution: &str) -> (u32, u32) {
     let (max_w, max_h) = match resolution {
         "source" => (3840u32, 2160u32),
+        "1440p" => (2560u32, 1440u32),
         "720p" => (1280u32, 720u32),
         "480p" => (854u32, 480u32),
         _ => (1920u32, 1080u32),
@@ -1120,13 +1455,84 @@ struct RecordingShared {
     height: u32,
     fps: u32,
     file_path: PathBuf,
-    preview_data_url: Mutex<Option<String>>,
+    region_bounds: Option<RectI32>,
+    show_border: bool,
+    masks: Mutex<Vec<MaskRegion>>,
     last_error: Mutex<Option<String>>,
 }
 
 struct ActiveRecording {
     shared: Arc<RecordingShared>,
     handle: Option<JoinHandle<Result<(u32, u64, u64), String>>>,
+}
+
+fn resolve_recording_dir(custom_dir: Option<&str>) -> PathBuf {
+    if let Some(raw) = custom_dir {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+    }
+    get_recordings_dir()
+}
+
+fn sync_recording_indicator_from_shared(obox: &OboxApi, shared: &RecordingShared) {
+    if !shared.show_border {
+        return;
+    }
+    let Some(b) = shared.region_bounds else {
+        return;
+    };
+    let paused = shared.paused_flag.load(Ordering::Relaxed);
+    let masks = shared
+        .masks
+        .lock()
+        .map(|g| active_masks_to_overlay_json(&g))
+        .unwrap_or_default();
+    let _ = obox.env.set_recording_indicator(json!({
+        "active": true,
+        "x": b.x,
+        "y": b.y,
+        "width": b.width,
+        "height": b.height,
+        "paused": paused,
+        "masks": masks
+    }));
+}
+
+fn sync_active_recording_indicator(obox: &OboxApi) {
+    if let Ok(guard) = recording_slot().lock() {
+        if let Some(rec) = guard.as_ref() {
+            sync_recording_indicator_from_shared(obox, &rec.shared);
+        }
+    }
+}
+
+fn resolve_default_region_bounds(spec: &CaptureSpec, indicator_bounds: Option<RectI32>) -> Option<RectI32> {
+    if let Some(b) = indicator_bounds {
+        return Some(b);
+    }
+    if let Some(b) = spec.global_bounds {
+        return Some(b);
+    }
+    if let Ok(monitors) = Monitor::all() {
+        if let Some(m) = spec
+            .monitor_index
+            .and_then(|idx| monitors.get(idx))
+            .or_else(|| monitors.first())
+        {
+            return Some(RectI32 {
+                x: m.x().unwrap_or(0),
+                y: m.y().unwrap_or(0),
+                width: m.width().unwrap_or(1).max(1),
+                height: m.height().unwrap_or(1).max(1),
+            });
+        }
+    }
+    None
 }
 
 fn start_native_recording(
@@ -1136,12 +1542,23 @@ fn start_native_recording(
     fps: u32,
     bitrate_mode: &str,
     indicator_bounds: Option<RectI32>,
+    save_dir: Option<&str>,
+    show_border: bool,
 ) -> Result<Value, String> {
     // Stop any previous active recording first
     let _ = stop_native_recording(obox);
 
+    let initial_masks = pre_recording_masks_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
     // Probe one frame synchronously to verify permissions and determine exact output dimensions
-    let first_frame = capture_spec_rgba(&spec)?;
+    let mut first_frame = capture_spec_rgba(&spec)?;
+    if !initial_masks.is_empty() {
+        apply_masks_to_frame(&mut first_frame, &initial_masks);
+    }
+
     let (out_w, out_h) = compute_recording_dimensions(first_frame.width, first_frame.height, resolution);
     let target_fps = fps.clamp(5, 30);
     let jpeg_quality: u8 = match bitrate_mode {
@@ -1150,7 +1567,7 @@ fn start_native_recording(
         _ => 72,
     };
 
-    let dir = get_recordings_dir();
+    let dir = resolve_recording_dir(save_dir);
     let file_path = dir.join(format!("recording-{}.avi", now_ms()));
     let mut avi = MjpegAviWriter::create(&file_path, out_w, out_h, target_fps)?;
 
@@ -1168,26 +1585,8 @@ fn start_native_recording(
     encode_rgb_to_jpeg(&rgb_scratch, out_w, out_h, jpeg_quality, &mut jpeg_scratch)?;
     avi.write_frame(&jpeg_scratch)?;
 
-    // Build initial small preview thumbnail
-    let (pw, ph) = compute_recording_dimensions(first_frame.width, first_frame.height, "480p");
-    let mut prev_rgb = Vec::with_capacity((pw as usize) * (ph as usize) * 3);
-    let mut prev_jpg = Vec::with_capacity(32 * 1024);
-    rgba_to_scaled_rgb(
-        &first_frame.rgba,
-        first_frame.width,
-        first_frame.height,
-        pw,
-        ph,
-        &mut prev_rgb,
-    );
-    let initial_preview = if encode_rgb_to_jpeg(&prev_rgb, pw, ph, 65, &mut prev_jpg).is_ok() {
-        Some(format!(
-            "data:image/jpeg;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&prev_jpg)
-        ))
-    } else {
-        None
-    };
+    let region_bounds = resolve_default_region_bounds(&spec, indicator_bounds);
+    let show_indicator = show_border && indicator_bounds.is_some();
 
     let shared = Arc::new(RecordingShared {
         stop_flag: AtomicBool::new(false),
@@ -1199,19 +1598,15 @@ fn start_native_recording(
         height: out_h,
         fps: target_fps,
         file_path: file_path.clone(),
-        preview_data_url: Mutex::new(initial_preview),
+        region_bounds,
+        show_border: show_indicator,
+        masks: Mutex::new(initial_masks.clone()),
         last_error: Mutex::new(None),
     });
 
-    // Show click-through dashed red recording border if bounds are available
-    if let Some(b) = indicator_bounds {
-        let _ = obox.env.set_recording_indicator(json!({
-            "active": true,
-            "x": b.x,
-            "y": b.y,
-            "width": b.width,
-            "height": b.height
-        }));
+    // Show click-through dashed red recording border + any active privacy masks
+    if show_indicator {
+        sync_recording_indicator_from_shared(obox, &shared);
     }
 
     let worker_shared = Arc::clone(&shared);
@@ -1219,11 +1614,8 @@ fn start_native_recording(
         let frame_interval = Duration::from_micros(1_000_000 / target_fps.max(1) as u64);
         let mut active_elapsed_ms: u64 = 0;
         let mut last_tick = Instant::now();
-        let mut last_preview = Instant::now();
         let mut rgb_buf = rgb_scratch;
         let mut jpg_buf = jpeg_scratch;
-        let mut p_rgb = prev_rgb;
-        let mut p_jpg = prev_jpg;
 
         while !worker_shared.stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
@@ -1241,7 +1633,15 @@ fn start_native_recording(
                 .store(active_elapsed_ms, Ordering::Relaxed);
 
             match capture_spec_rgba(&spec) {
-                Ok(frame) => {
+                Ok(mut frame) => {
+                    let live_masks = worker_shared
+                        .masks
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    if !live_masks.is_empty() {
+                        apply_masks_to_frame(&mut frame, &live_masks);
+                    }
                     rgba_to_scaled_rgb(
                         &frame.rgba,
                         frame.width,
@@ -1263,27 +1663,6 @@ fn start_native_recording(
                         worker_shared
                             .bytes_written
                             .store(avi.bytes_written, Ordering::Relaxed);
-                    }
-
-                    if last_preview.elapsed() >= Duration::from_millis(450) {
-                        last_preview = Instant::now();
-                        rgba_to_scaled_rgb(
-                            &frame.rgba,
-                            frame.width,
-                            frame.height,
-                            pw,
-                            ph,
-                            &mut p_rgb,
-                        );
-                        if encode_rgb_to_jpeg(&p_rgb, pw, ph, 62, &mut p_jpg).is_ok() {
-                            let url = format!(
-                                "data:image/jpeg;base64,{}",
-                                base64::engine::general_purpose::STANDARD.encode(&p_jpg)
-                            );
-                            if let Ok(mut g) = worker_shared.preview_data_url.lock() {
-                                *g = Some(url);
-                            }
-                        }
                     }
                 }
                 Err(err) => {
@@ -1314,21 +1693,21 @@ fn start_native_recording(
     Ok(json!({
         "ok": true,
         "recording": true,
+        "paused": false,
         "width": out_w,
         "height": out_h,
         "fps": target_fps,
-        "filePath": file_path.to_string_lossy().to_string()
+        "filePath": file_path.to_string_lossy().to_string(),
+        "masks": masks_to_json(&initial_masks)
     }))
 }
 
 fn stop_native_recording(obox: &OboxApi) -> Result<Value, String> {
     let _ = obox.env.set_recording_indicator(json!({ "active": false }));
-
     let active = recording_slot()
         .lock()
         .ok()
         .and_then(|mut guard| guard.take());
-
     let Some(mut rec) = active else {
         return Ok(json!({
             "ok": false,
@@ -1336,7 +1715,6 @@ fn stop_native_recording(obox: &OboxApi) -> Result<Value, String> {
             "error": "No active recording session"
         }));
     };
-
     rec.shared.stop_flag.store(true, Ordering::SeqCst);
     let outcome = if let Some(handle) = rec.handle.take() {
         match handle.join() {
@@ -1351,15 +1729,7 @@ fn stop_native_recording(obox: &OboxApi) -> Result<Value, String> {
             rec.shared.elapsed_ms.load(Ordering::Relaxed),
         ))
     };
-
     let (frame_count, file_size_bytes, duration_ms) = outcome?;
-    let preview = rec
-        .shared
-        .preview_data_url
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-
     Ok(json!({
         "ok": true,
         "recording": false,
@@ -1369,28 +1739,90 @@ fn stop_native_recording(obox: &OboxApi) -> Result<Value, String> {
         "fps": rec.shared.fps,
         "frameCount": frame_count,
         "durationMs": duration_ms,
-        "fileSizeBytes": file_size_bytes,
-        "previewDataUrl": preview
+        "fileSizeBytes": file_size_bytes
     }))
+}
+
+fn current_masks_list() -> Vec<MaskRegion> {
+    if let Ok(guard) = recording_slot().lock() {
+        if let Some(rec) = guard.as_ref() {
+            if let Ok(m) = rec.shared.masks.lock() {
+                return m.clone();
+            }
+        }
+    }
+    pre_recording_masks_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn mutate_masks<F>(obox: &OboxApi, f: F) -> Vec<MaskRegion>
+where
+    F: FnOnce(&mut Vec<MaskRegion>),
+{
+    let mut updated = Vec::new();
+    let mut applied_to_active = false;
+    if let Ok(guard) = recording_slot().lock() {
+        if let Some(rec) = guard.as_ref() {
+            if let Ok(mut masks) = rec.shared.masks.lock() {
+                f(&mut masks);
+                updated = masks.clone();
+                applied_to_active = true;
+            }
+            if applied_to_active {
+                sync_recording_indicator_from_shared(obox, &rec.shared);
+            }
+        }
+    }
+    if let Ok(mut pre) = pre_recording_masks_slot().lock() {
+        if applied_to_active {
+            *pre = updated.clone();
+        } else {
+            f(&mut pre);
+            updated = pre.clone();
+        }
+    }
+    updated
 }
 
 fn recording_status_json() -> Value {
     let guard = match recording_slot().lock() {
         Ok(g) => g,
         Err(_) => {
-            return json!({ "ok": true, "recording": false });
+            return json!({
+                "ok": true,
+                "recording": false,
+                "masks": masks_to_json(&current_masks_list())
+            });
         }
     };
     let Some(rec) = guard.as_ref() else {
-        return json!({ "ok": true, "recording": false });
+        let pre = pre_recording_masks_slot()
+            .lock()
+            .map(|g| masks_to_json(&g))
+            .unwrap_or_default();
+        return json!({
+            "ok": true,
+            "recording": false,
+            "masks": pre
+        });
     };
-    let preview = rec
-        .shared
-        .preview_data_url
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
     let last_error = rec.shared.last_error.lock().ok().and_then(|g| g.clone());
+    let masks = rec
+        .shared
+        .masks
+        .lock()
+        .map(|g| masks_to_json(&g))
+        .unwrap_or_default();
+    let region_json = rec.shared.region_bounds.map(|b| {
+        json!({
+            "x": b.x,
+            "y": b.y,
+            "width": b.width,
+            "height": b.height
+        })
+    });
     json!({
         "ok": true,
         "recording": true,
@@ -1402,7 +1834,8 @@ fn recording_status_json() -> Value {
         "height": rec.shared.height,
         "fps": rec.shared.fps,
         "filePath": rec.shared.file_path.to_string_lossy().to_string(),
-        "previewDataUrl": preview,
+        "regionBounds": region_json,
+        "masks": masks,
         "error": last_error
     })
 }
@@ -1463,7 +1896,17 @@ fn build_pin_window_html(data_url: &str, width: u32, height: u32) -> String {
 // ============================================================================
 
 fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Value, String> {
-    let sel = obox.env.select_screen_region(json!({ "mode": mode }))?;
+    let cfg = load_config(obox, ext_id);
+    let sel = obox.env.select_screen_region(json!({
+        "mode": mode,
+        "defaultColor": cfg.get("defaultColor").and_then(Value::as_str).unwrap_or("#ef4444"),
+        "defaultStrokeWidth": cfg.get("defaultStrokeWidth").and_then(Value::as_u64).unwrap_or(3),
+        "defaultAction": cfg.get("defaultCaptureAction").and_then(Value::as_str).unwrap_or("copy"),
+        "maskOpacity": cfg.get("maskOpacity").and_then(Value::as_f64).unwrap_or(0.40),
+        "blurStrength": cfg.get("blurStrength").and_then(Value::as_u64).unwrap_or(14),
+        "mosaicBlockSize": cfg.get("mosaicBlockSize").and_then(Value::as_u64).unwrap_or(14),
+        "coverColor": cfg.get("coverColor").and_then(Value::as_str).unwrap_or("#0f172a")
+    }))?;
     if sel.get("canceled").and_then(Value::as_bool).unwrap_or(true)
         || !sel.get("ok").and_then(Value::as_bool).unwrap_or(false)
     {
@@ -1477,15 +1920,15 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             "record" => "record",
             "scroll" => "scroll",
             "ocr" => "ocr",
-            _ => "annotate",
+            _ => cfg.get("defaultCaptureAction").and_then(Value::as_str).unwrap_or("copy"),
         })
         .to_string();
 
     let spec = parse_capture_spec(&sel);
+    let show_notif = cfg.get("showNotification").and_then(Value::as_bool).unwrap_or(true);
 
-    // Recording starts immediately in Rust with click-through dashed red border!
+    // Recording starts immediately in Rust with click-through dashed red border + privacy masks
     if action == "record" || mode == "record" {
-        let cfg = load_config(obox, ext_id);
         let resolution = cfg
             .get("resolution")
             .and_then(Value::as_str)
@@ -1495,14 +1938,26 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             .get("bitrateMode")
             .and_then(Value::as_str)
             .unwrap_or("high");
+        let save_dir = cfg.get("recordingSaveDirectory").and_then(Value::as_str);
+        let show_border = cfg
+            .get("showRecordingBorder")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let indicator_bounds = if spec.all_monitors {
             None
         } else {
             spec.global_bounds
         };
-
-        let started =
-            start_native_recording(obox, spec, resolution, fps, bitrate_mode, indicator_bounds)?;
+        let started = start_native_recording(
+            obox,
+            spec,
+            resolution,
+            fps,
+            bitrate_mode,
+            indicator_bounds,
+            save_dir,
+            show_border,
+        )?;
         set_pending_action(json!({
             "action": "recording-active",
             "selection": sel,
@@ -1514,6 +1969,20 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
 
     // Native Rust multi-monitor capture of the exact selected region
     let mut frame = capture_spec_rgba(&spec)?;
+
+    // 1. Apply any blur / mosaic / cover effectRegions drawn directly on the live mask
+    if let Some(arr) = sel.get("effectRegions").and_then(Value::as_array) {
+        let effect_masks: Vec<MaskRegion> = arr
+            .iter()
+            .enumerate()
+            .map(|(i, v)| parse_mask_from_value(v, format!("fx-{i}")))
+            .collect();
+        if !effect_masks.is_empty() {
+            apply_masks_to_frame(&mut frame, &effect_masks);
+        }
+    }
+
+    // 2. Alpha-composite raster annotations (shapes, arrows, text, numbered badges, highlighter, cover)
     if let Some(overlay_url) = sel
         .get("overlayDataUrl")
         .and_then(Value::as_str)
@@ -1523,12 +1992,12 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             composite_rgba_over(&mut frame, &ov_frame);
         }
     }
+
     let png_bytes = encode_png_bytes(frame.width, frame.height, &frame.rgba)?;
     let data_url = format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&png_bytes)
     );
-
     save_capture_history_entry(
         obox,
         ext_id,
@@ -1542,14 +2011,16 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
     match action.as_str() {
         "copy" => {
             let _ = obox.env.clipboard.write_image(&data_url);
-            let _ = obox.window.show_notification(&ShowNotificationOptions {
-                title: Some("截图已复制到剪贴板".to_string()),
-                body: Some(format!("尺寸 {} × {} px", frame.width, frame.height)),
-                tone: Some("success".to_string()),
-                icon: Some("Camera".to_string()),
-                duration_ms: Some(2600),
-                ..Default::default()
-            });
+            if show_notif {
+                let _ = obox.window.show_notification(&ShowNotificationOptions {
+                    title: Some("截图已复制到剪贴板".to_string()),
+                    body: Some(format!("尺寸 {} × {} px", frame.width, frame.height)),
+                    tone: Some("success".to_string()),
+                    icon: Some("Camera".to_string()),
+                    duration_ms: Some(2600),
+                    ..Default::default()
+                });
+            }
             Ok(json!({
                 "ok": true,
                 "action": "copy",
@@ -1558,26 +2029,71 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             }))
         }
         "save" => {
-            let default_name = format!("screenshot-{}.png", now_ms());
-            let picked = obox.window.show_save_dialog(Some(&SaveDialogOptions {
-                title: Some("保存截图".to_string()),
-                default_path: Some(default_name),
-                filters: Some(vec![FileDialogFilter {
+            let prefix = cfg
+                .get("fileNamePrefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("screenshot");
+            let img_fmt = cfg
+                .get("imageFormat")
+                .and_then(Value::as_str)
+                .unwrap_or("png");
+            let is_jpeg = img_fmt.eq_ignore_ascii_case("jpeg") || img_fmt.eq_ignore_ascii_case("jpg");
+            let ext = if is_jpeg { "jpg" } else { "png" };
+            let file_name = format!("{prefix}-{}.{ext}", now_ms());
+            let save_dir = cfg
+                .get("saveDirectory")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let default_path = if !save_dir.is_empty() && Path::new(save_dir).is_dir() {
+                Path::new(save_dir).join(&file_name).to_string_lossy().to_string()
+            } else {
+                file_name
+            };
+            let filter = if is_jpeg {
+                FileDialogFilter {
+                    name: "JPEG Image".to_string(),
+                    extensions: vec!["jpg".to_string(), "jpeg".to_string()],
+                }
+            } else {
+                FileDialogFilter {
                     name: "PNG Image".to_string(),
                     extensions: vec!["png".to_string()],
-                }]),
+                }
+            };
+            let picked = obox.window.show_save_dialog(Some(&SaveDialogOptions {
+                title: Some("保存截图".to_string()),
+                default_path: Some(default_path),
+                filters: Some(vec![filter]),
             }));
             if let Some(save_path) = picked {
-                fs::write(&save_path, &png_bytes)
-                    .map_err(|e| format!("Failed to save PNG file: {e}"))?;
-                let _ = obox.window.show_notification(&ShowNotificationOptions {
-                    title: Some("截图已保存".to_string()),
-                    body: Some(save_path.clone()),
-                    tone: Some("success".to_string()),
-                    icon: Some("Download".to_string()),
-                    duration_ms: Some(3000),
-                    ..Default::default()
-                });
+                let out_bytes = if is_jpeg || save_path.to_lowercase().ends_with(".jpg") || save_path.to_lowercase().ends_with(".jpeg") {
+                    let q = cfg.get("jpegQuality").and_then(Value::as_u64).unwrap_or(92).clamp(50, 100) as u8;
+                    let mut rgb = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 3);
+                    rgba_to_scaled_rgb(&frame.rgba, frame.width, frame.height, frame.width, frame.height, &mut rgb);
+                    let mut jpg = Vec::with_capacity(128 * 1024);
+                    encode_rgb_to_jpeg(&rgb, frame.width, frame.height, q, &mut jpg)?;
+                    jpg
+                } else {
+                    png_bytes
+                };
+                fs::write(&save_path, &out_bytes)
+                    .map_err(|e| format!("Failed to save image file: {e}"))?;
+                if cfg.get("autoCopyOnSave").and_then(Value::as_bool).unwrap_or(false) {
+                    let _ = obox.env.clipboard.write_image(&data_url);
+                }
+                if show_notif {
+                    let _ = obox.window.show_notification(&ShowNotificationOptions {
+                        title: Some("截图已保存".to_string()),
+                        body: Some(save_path.clone()),
+                        tone: Some("success".to_string()),
+                        icon: Some("Download".to_string()),
+                        duration_ms: Some(3000),
+                        ..Default::default()
+                    });
+                }
                 Ok(json!({
                     "ok": true,
                     "action": "save",
@@ -1899,8 +2415,21 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     .or_else(|| cfg.get("bitrateMode").and_then(Value::as_str))
                     .unwrap_or("high");
                 let spec = parse_capture_spec(&opts);
-                let started =
-                    start_native_recording(&obox_c, spec, resolution, fps, bitrate_mode, None)?;
+                let save_dir = cfg.get("recordingSaveDirectory").and_then(Value::as_str);
+                let show_border = cfg
+                    .get("showRecordingBorder")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let started = start_native_recording(
+                    &obox_c,
+                    spec,
+                    resolution,
+                    fps,
+                    bitrate_mode,
+                    None,
+                    save_dir,
+                    show_border,
+                )?;
                 set_pending_action(json!({
                     "action": "recording-active",
                     "recording": started
@@ -1976,6 +2505,11 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                 } else {
                     spec.global_bounds
                 };
+                let save_dir = cfg.get("recordingSaveDirectory").and_then(Value::as_str);
+                let show_border = cfg
+                    .get("showRecordingBorder")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 start_native_recording(
                     &obox_c,
                     spec,
@@ -1983,35 +2517,262 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     fps,
                     bitrate_mode,
                     indicator_bounds,
+                    save_dir,
+                    show_border,
                 )
             });
         ctx.subscriptions.push(d);
     }
     {
+        let obox_c = obox.clone();
         let d = obox
             .commands
             .register_command("screenshots.pauseRecording", move |_| {
+                let mut ok = false;
                 if let Ok(guard) = recording_slot().lock() {
                     if let Some(rec) = guard.as_ref() {
                         rec.shared.paused_flag.store(true, Ordering::SeqCst);
-                        return Ok(json!({ "ok": true, "paused": true }));
+                        ok = true;
                     }
                 }
-                Ok(json!({ "ok": false, "paused": false }))
+                if ok {
+                    sync_active_recording_indicator(&obox_c);
+                }
+                Ok(json!({ "ok": ok, "paused": ok }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.resumeRecording", move |_| {
+                let mut ok = false;
+                if let Ok(guard) = recording_slot().lock() {
+                    if let Some(rec) = guard.as_ref() {
+                        rec.shared.paused_flag.store(false, Ordering::SeqCst);
+                        ok = true;
+                    }
+                }
+                if ok {
+                    sync_active_recording_indicator(&obox_c);
+                }
+                Ok(json!({ "ok": ok, "paused": false }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    // Real-time Recording Privacy Masks (Blur / Cover / Mosaic) — add, screen-pick, update, remove, clear
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.addRecordingMask", move |args| {
+                let payload = args.first().cloned().unwrap_or_else(|| json!({}));
+                let mask = parse_mask_from_value(&payload, format!("mask-{}", now_ms()));
+                let mask_json = mask_to_json(&mask);
+                let updated = mutate_masks(&obox_c, |list| {
+                    list.push(mask);
+                });
+                Ok(json!({
+                    "ok": true,
+                    "mask": mask_json,
+                    "masks": masks_to_json(&updated)
+                }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let eid = ext_id.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.pickRecordingMask", move |args| {
+                let payload = args.first().cloned().unwrap_or_else(|| json!({}));
+                let cfg = load_config(&obox_c, &eid);
+                let kind = payload
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("blur");
+                let sel = obox_c.env.select_screen_region(json!({
+                    "mode": "mask",
+                    "maskKind": kind,
+                    "coverColor": payload
+                        .get("color")
+                        .and_then(Value::as_str)
+                        .or_else(|| cfg.get("coverColor").and_then(Value::as_str))
+                        .unwrap_or("#0f172a")
+                }))?;
+                if sel.get("canceled").and_then(Value::as_bool).unwrap_or(true)
+                    || !sel.get("ok").and_then(Value::as_bool).unwrap_or(false)
+                {
+                    return Ok(json!({ "ok": false, "canceled": true }));
+                }
+                let picked_bounds = sel.get("bounds").and_then(|b| {
+                    Some(RectI32 {
+                        x: b.get("x")?.as_i64()? as i32,
+                        y: b.get("y")?.as_i64()? as i32,
+                        width: b.get("width")?.as_u64()? as u32,
+                        height: b.get("height")?.as_u64()? as u32,
+                    })
+                });
+                let Some(pb) = picked_bounds else {
+                    return Ok(json!({ "ok": false, "error": "Invalid picked mask bounds" }));
+                };
+                // Compute normalized 0..1 coordinates against the active recording region (or displayBounds fallback)
+                let ref_bounds = recording_slot()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|r| r.shared.region_bounds))
+                    .or_else(|| {
+                        sel.get("displayBounds").and_then(|b| {
+                            Some(RectI32 {
+                                x: b.get("x")?.as_i64()? as i32,
+                                y: b.get("y")?.as_i64()? as i32,
+                                width: b.get("width")?.as_u64()? as u32,
+                                height: b.get("height")?.as_u64()? as u32,
+                            })
+                        })
+                    })
+                    .unwrap_or(pb);
+
+                let rw = ref_bounds.width.max(1) as f64;
+                let rh = ref_bounds.height.max(1) as f64;
+                let nx0 = ((pb.x - ref_bounds.x) as f64 / rw).clamp(0.0, 0.98);
+                let ny0 = ((pb.y - ref_bounds.y) as f64 / rh).clamp(0.0, 0.98);
+                let nx1 = (((pb.x + pb.width as i32) - ref_bounds.x) as f64 / rw).clamp(nx0 + 0.01, 1.0);
+                let ny1 = (((pb.y + pb.height as i32) - ref_bounds.y) as f64 / rh).clamp(ny0 + 0.01, 1.0);
+
+                let default_strength = if kind == "mosaic" {
+                    cfg.get("mosaicBlockSize").and_then(Value::as_u64).unwrap_or(14)
+                } else {
+                    cfg.get("blurStrength").and_then(Value::as_u64).unwrap_or(14)
+                };
+                let strength = payload
+                    .get("strength")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default_strength)
+                    .clamp(4, 36) as u32;
+                let color = payload
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .or_else(|| cfg.get("coverColor").and_then(Value::as_str))
+                    .unwrap_or("#0f172a")
+                    .to_string();
+                let label = payload
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| match kind {
+                        "cover" => "遮挡".to_string(),
+                        "mosaic" => "马赛克".to_string(),
+                        _ => "模糊".to_string(),
+                    });
+
+                let mask = MaskRegion {
+                    id: format!("mask-{}", now_ms()),
+                    kind: kind.to_string(),
+                    x: nx0,
+                    y: ny0,
+                    width: (nx1 - nx0).max(0.01),
+                    height: (ny1 - ny0).max(0.01),
+                    color,
+                    strength,
+                    label,
+                    enabled: true,
+                };
+                let mask_json = mask_to_json(&mask);
+                let updated = mutate_masks(&obox_c, |list| {
+                    list.push(mask);
+                });
+                Ok(json!({
+                    "ok": true,
+                    "mask": mask_json,
+                    "masks": masks_to_json(&updated)
+                }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.updateRecordingMask", move |args| {
+                let payload = args.first().cloned().unwrap_or_else(|| json!({}));
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                if id.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "id is required" }));
+                }
+                let updated = mutate_masks(&obox_c, |list| {
+                    if let Some(m) = list.iter_mut().find(|item| item.id == id) {
+                        if let Some(en) = payload.get("enabled").and_then(Value::as_bool) {
+                            m.enabled = en;
+                        }
+                        if let Some(st) = payload.get("strength").and_then(Value::as_u64) {
+                            m.strength = st.clamp(4, 36) as u32;
+                        }
+                        if let Some(col) = payload.get("color").and_then(Value::as_str) {
+                            if !col.trim().is_empty() {
+                                m.color = col.to_string();
+                            }
+                        }
+                        if let Some(lbl) = payload.get("label").and_then(Value::as_str) {
+                            if !lbl.trim().is_empty() {
+                                m.label = lbl.to_string();
+                            }
+                        }
+                        if let Some(v) = payload.get("x").and_then(Value::as_f64) {
+                            m.x = v.clamp(0.0, 0.98);
+                        }
+                        if let Some(v) = payload.get("y").and_then(Value::as_f64) {
+                            m.y = v.clamp(0.0, 0.98);
+                        }
+                        if let Some(v) = payload.get("width").and_then(Value::as_f64) {
+                            m.width = v.clamp(0.01, 1.0 - m.x);
+                        }
+                        if let Some(v) = payload.get("height").and_then(Value::as_f64) {
+                            m.height = v.clamp(0.01, 1.0 - m.y);
+                        }
+                    }
+                });
+                Ok(json!({ "ok": true, "masks": masks_to_json(&updated) }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.removeRecordingMask", move |args| {
+                let id = args
+                    .first()
+                    .and_then(|v| v.get("id").and_then(Value::as_str).or_else(|| v.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                let updated = mutate_masks(&obox_c, |list| {
+                    list.retain(|m| m.id != id);
+                });
+                Ok(json!({ "ok": true, "masks": masks_to_json(&updated) }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.clearRecordingMasks", move |_| {
+                let updated = mutate_masks(&obox_c, |list| {
+                    list.clear();
+                });
+                Ok(json!({ "ok": true, "masks": masks_to_json(&updated) }))
             });
         ctx.subscriptions.push(d);
     }
     {
         let d = obox
             .commands
-            .register_command("screenshots.resumeRecording", move |_| {
-                if let Ok(guard) = recording_slot().lock() {
-                    if let Some(rec) = guard.as_ref() {
-                        rec.shared.paused_flag.store(false, Ordering::SeqCst);
-                        return Ok(json!({ "ok": true, "paused": false }));
-                    }
-                }
-                Ok(json!({ "ok": false, "paused": false }))
+            .register_command("screenshots.listRecordingMasks", move |_| {
+                Ok(json!({ "ok": true, "masks": masks_to_json(&current_masks_list()) }))
             });
         ctx.subscriptions.push(d);
     }
@@ -2320,6 +3081,69 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                 let handle = obox_c.db.open(&eid, Some(DB_NAME))?;
                 handle.run("DELETE FROM captures WHERE id = ?1", &[Value::String(id)])?;
                 Ok(json!({ "ok": true }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let eid = ext_id.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.clearHistory", move |_| {
+                let handle = obox_c.db.open(&eid, Some(DB_NAME))?;
+                handle.run("DELETE FROM captures", &[])?;
+                Ok(json!({ "ok": true }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let eid = ext_id.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.resetConfig", move |_| {
+                let defaults = default_config();
+                let handle = obox_c.db.open(&eid, Some(DB_NAME))?;
+                handle.run(
+                    "INSERT INTO config (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    &[
+                        Value::String("settings".to_string()),
+                        Value::String(defaults.to_string()),
+                    ],
+                )?;
+                Ok(json!({ "ok": true, "config": defaults }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.pickDirectory", move |args| {
+                let title = args
+                    .first()
+                    .and_then(|v| v.get("title").and_then(Value::as_str))
+                    .unwrap_or("选择默认保存目录")
+                    .to_string();
+                let default_path = args
+                    .first()
+                    .and_then(|v| v.get("defaultPath").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
+                let picked = obox_c.window.show_open_dialog(Some(&OpenDialogOptions {
+                    title: Some(title),
+                    default_path,
+                    can_select_files: Some(false),
+                    can_select_folders: Some(true),
+                    can_select_many: Some(false),
+                    filters: None,
+                }));
+                if let Some(dir) = picked.and_then(|v| v.into_iter().next()) {
+                    Ok(json!({ "ok": true, "path": dir }))
+                } else {
+                    Ok(json!({ "ok": false, "canceled": true }))
+                }
             });
         ctx.subscriptions.push(d);
     }

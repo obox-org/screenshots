@@ -12,7 +12,9 @@
   "target": "win32-x64",
   "main": "index.dll",
   "defaultLocale": "zh-CN",
-  "activationEvents": ["*"],
+  "activationEvents": [
+    "*"
+  ],
   "contributes": {
     "apps": [
       {
@@ -22,32 +24,199 @@
         "icon": "Scissors",
         "entry": "ui/index.html",
         "defaultLaunchMode": "window",
-        "defaultSize": { "width": 1180, "height": 780 }
+        "defaultSize": {
+          "width": 1180,
+          "height": 780
+        }
       }
     ],
     "commands": [
-      { "command": "screenshots.open", "title": "%cmd.open%", "icon": "Scissors", "category": "Screenshots" },
-      { "command": "screenshots.capture", "title": "%cmd.capture%", "icon": "Camera", "category": "Screenshots" },
-      { "command": "screenshots.scrollCapture", "title": "%cmd.scrollCapture%", "icon": "ScrollText", "category": "Screenshots" },
-      { "command": "screenshots.recordScreen", "title": "%cmd.recordScreen%", "icon": "Video", "category": "Screenshots" },
-      { "command": "screenshots.recordRegion", "title": "%cmd.recordRegion%", "icon": "Crop", "category": "Screenshots" },
-      { "command": "screenshots.ocrTranslate", "title": "%cmd.ocrTranslate%", "icon": "Languages", "category": "Screenshots" },
-      { "command": "screenshots.listMonitors", "title": "%cmd.listMonitors%", "icon": "Monitor", "category": "Screenshots" },
-      { "command": "screenshots.captureRegion", "title": "%cmd.captureRegion%", "icon": "Camera", "category": "Screenshots" },
-      { "command": "screenshots.startRecording", "title": "%cmd.startRecording%", "icon": "Video", "category": "Screenshots" },
-      { "command": "screenshots.pauseRecording", "title": "%cmd.pauseRecording%", "icon": "Pause", "category": "Screenshots" },
-      { "command": "screenshots.resumeRecording", "title": "%cmd.resumeRecording%", "icon": "Play", "category": "Screenshots" },
-      { "command": "screenshots.stopRecording", "title": "%cmd.stopRecording%", "icon": "Square", "category": "Screenshots" },
-      { "command": "screenshots.recordingStatus", "title": "%cmd.recordingStatus%", "icon": "Activity", "category": "Screenshots" },
-      { "command": "screenshots.exportRecording", "title": "%cmd.exportRecording%", "icon": "Download", "category": "Screenshots" },
-      { "command": "screenshots.stitchFrames", "title": "%cmd.stitchFrames%", "icon": "ScrollText", "category": "Screenshots" },
-      { "command": "screenshots.aiTranslate", "title": "%cmd.aiTranslate%", "icon": "Languages", "category": "Screenshots" },
-      { "command": "screenshots.getConfig", "title": "%cmd.getConfig%", "icon": "Settings", "category": "Screenshots" },
-      { "command": "screenshots.saveConfig", "title": "%cmd.saveConfig%", "icon": "Settings", "category": "Screenshots" },
-      { "command": "screenshots.getHistory", "title": "%cmd.getHistory%", "icon": "History", "category": "Screenshots" },
-      { "command": "screenshots.saveHistory", "title": "%cmd.saveHistory%", "icon": "History", "category": "Screenshots" },
-      { "command": "screenshots.deleteHistory", "title": "%cmd.deleteHistory%", "icon": "Trash2", "category": "Screenshots" },
-      { "command": "screenshots.takePendingAction", "title": "%cmd.takePendingAction%", "icon": "Scissors", "category": "Screenshots" }
+      {
+        "command": "screenshots.open",
+        "title": "%cmd.open%",
+        "icon": "Scissors",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.capture",
+        "title": "%cmd.capture%",
+        "icon": "Camera",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.scrollCapture",
+        "title": "%cmd.scrollCapture%",
+        "icon": "ScrollText",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.recordScreen",
+        "title": "%cmd.recordScreen%",
+        "icon": "Video",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.recordRegion",
+        "title": "%cmd.recordRegion%",
+        "icon": "Crop",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.ocrTranslate",
+        "title": "%cmd.ocrTranslate%",
+        "icon": "Languages",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.listMonitors",
+        "title": "%cmd.listMonitors%",
+        "icon": "Monitor",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.captureRegion",
+        "title": "%cmd.captureRegion%",
+        "icon": "Camera",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.startRecording",
+        "title": "%cmd.startRecording%",
+        "icon": "Video",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.pauseRecording",
+        "title": "%cmd.pauseRecording%",
+        "icon": "Pause",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.resumeRecording",
+        "title": "%cmd.resumeRecording%",
+        "icon": "Play",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.stopRecording",
+        "title": "%cmd.stopRecording%",
+        "icon": "Square",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.recordingStatus",
+        "title": "%cmd.recordingStatus%",
+        "icon": "Activity",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.exportRecording",
+        "title": "%cmd.exportRecording%",
+        "icon": "Download",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.stitchFrames",
+        "title": "%cmd.stitchFrames%",
+        "icon": "ScrollText",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.aiTranslate",
+        "title": "%cmd.aiTranslate%",
+        "icon": "Languages",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.getConfig",
+        "title": "%cmd.getConfig%",
+        "icon": "Settings",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.saveConfig",
+        "title": "%cmd.saveConfig%",
+        "icon": "Settings",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.getHistory",
+        "title": "%cmd.getHistory%",
+        "icon": "History",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.saveHistory",
+        "title": "%cmd.saveHistory%",
+        "icon": "History",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.deleteHistory",
+        "title": "%cmd.deleteHistory%",
+        "icon": "Trash2",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.takePendingAction",
+        "title": "%cmd.takePendingAction%",
+        "icon": "Scissors",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.addRecordingMask",
+        "title": "添加录屏模糊/遮挡",
+        "icon": "EyeOff",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.pickRecordingMask",
+        "title": "屏幕框选录屏模糊/遮挡",
+        "icon": "Crop",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.updateRecordingMask",
+        "title": "更新录屏模糊/遮挡",
+        "icon": "Sliders",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.removeRecordingMask",
+        "title": "删除录屏模糊/遮挡",
+        "icon": "Trash2",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.clearRecordingMasks",
+        "title": "清空录屏模糊/遮挡",
+        "icon": "Trash2",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.listRecordingMasks",
+        "title": "获取录屏模糊/遮挡列表",
+        "icon": "List",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.clearHistory",
+        "title": "清空截图历史",
+        "icon": "Trash2",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.resetConfig",
+        "title": "恢复默认配置",
+        "icon": "RotateCcw",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.pickDirectory",
+        "title": "选择默认保存目录",
+        "icon": "FolderOpen",
+        "category": "Screenshots"
+      }
     ],
     "keybindings": [
       {

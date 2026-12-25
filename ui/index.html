@@ -490,6 +490,47 @@
       align-items: center;
       gap: 10px;
     }
+    .mask-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--wb-border);
+      background: var(--wb-bg-elevated, rgba(255,255,255,0.03));
+      flex-wrap: wrap;
+    }
+    .mask-item.disabled { opacity: 0.55; }
+    .settings-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 14px;
+      align-items: start;
+    }
+    .dir-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .dir-row input { flex: 1; min-width: 0; }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--wb-text-secondary);
+      padding: 4px 0;
+      cursor: pointer;
+    }
+    .toggle-row input[type="checkbox"] { width: 15px; height: 15px; cursor: pointer; }
+    .range-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .range-row input[type="range"] { flex: 1; }
     @media (max-width: 820px) {
       .split-2 { grid-template-columns: 1fr; }
       .side-col { border-right: none; border-bottom: 1px solid var(--wb-border); max-height: 280px; }
@@ -512,9 +553,10 @@
       <nav class="tabs" role="tablist">
         <button class="tab-btn active" data-tab="capture">区域截图 & 标注</button>
         <button class="tab-btn" data-tab="scroll">滚动长截图</button>
-        <button class="tab-btn" data-tab="record">录屏 & 区域录屏</button>
+        <button class="tab-btn" data-tab="record">录屏控制 & 遮挡</button>
         <button class="tab-btn" data-tab="ocr">AI OCR 翻译</button>
-        <button class="tab-btn" data-tab="history">历史 & 配置</button>
+        <button class="tab-btn" data-tab="history">历史记录</button>
+        <button class="tab-btn" data-tab="settings">工具配置</button>
       </nav>
 
       <div class="top-actions">
@@ -549,8 +591,9 @@
               <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
               <circle cx="12" cy="13" r="4"/>
             </svg>
-            <div style="font-size:13.5px; color:var(--wb-text); font-weight:500;">点击「立即截屏」或按下全局快捷键 <span class="mono">Ctrl+Shift+A</span></div>
-            <div style="font-size:12px;">支持拖拽框选区域、4× 像素放大镜、PixPin 风格标注、贴图置顶、复制、保存及 AI OCR 翻译</div>
+            <div style="font-size:13.5px; color:var(--wb-text); font-weight:500;">点击「全屏蒙版截屏」或按下全局快捷键 <span class="mono">Ctrl+Shift+A</span></div>
+            <div style="font-size:12px;">框选后可直接在全屏蒙版工具栏进行标注（矩形、圆弧矩形、圆形、箭头、直线、画笔、荧光笔、模糊、马赛克、遮挡、标数字、文本），完成后一键复制/保存/贴图/OCR</div>
+            <button class="btn primary" id="btnEmptyOverlayCapture" style="margin-top:6px;">立即启动全屏蒙版截屏标注</button>
           </div>
           <div class="canvas-shell" id="captureCanvasShell" style="display:none;">
             <canvas id="captureCanvas"></canvas>
@@ -642,37 +685,49 @@
         </div>
       </section>
 
-      <!-- ==================== TAB 3: SCREEN & REGION RECORDING ==================== -->
+      <!-- ==================== TAB 3: RECORDING CONTROLS & PRIVACY MASKS ==================== -->
       <section class="panel" id="panel-record">
         <div class="subbar">
-          <select id="recordSourceSelect" style="max-width: 220px;"></select>
-          <button class="btn" id="btnRecordRefreshPreview">刷新预览</button>
+          <button class="btn primary" id="btnRecModeRegion">蒙版框选区域录屏</button>
           <div class="divider-v"></div>
-          <button class="btn active-tool" id="btnRecModeFull">整屏/多屏录屏</button>
-          <button class="btn" id="btnRecModeRegion">蒙版框选录屏</button>
+          <select id="recordSourceSelect" style="max-width: 210px;"></select>
+          <button class="btn" id="btnStartRecord">开始整屏录制</button>
           <div class="divider-v"></div>
-          <span class="badge mono" id="recRegionBadge">全屏录制</span>
+          <span class="badge mono" id="recRegionBadge">未开始录制</span>
           <div style="margin-left:auto; display:flex; align-items:center; gap:6px;">
             <span class="badge rec mono" id="recLiveBadge" style="display:none;">
-              <span class="dot-pulse"></span>
+              <span class="dot-pulse" id="recPulseDot"></span>
               <span id="recTimerText">00:00</span>
             </span>
-            <button class="btn primary" id="btnStartRecord">开始录制</button>
-            <button class="btn" id="btnPauseRecord" style="display:none;">暂停</button>
-            <button class="btn danger" id="btnStopRecord" style="display:none;">停止录制</button>
+            <button class="btn" id="btnPauseRecord" style="display:none;">暂停录制</button>
+            <button class="btn danger" id="btnStopRecord" style="display:none;">停止并保存</button>
           </div>
         </div>
-
         <div class="split-2">
           <aside class="side-col">
             <div class="card">
-              <div style="font-weight:600; font-size:12.5px;">清晰度与编码配置</div>
+              <div style="display:flex; align-items:center; justify-content:space-between;">
+                <span style="font-weight:600; font-size:12.5px;">录屏控制台</span>
+                <span class="badge mono" id="recStateTag">待机</span>
+              </div>
+              <div style="font-size:11.5px; color:var(--wb-text-muted); line-height:1.5;">
+                区域录屏直接在桌面进行，不在扩展内显示冗余预览；您可以随时在右侧添加或删除实时「模糊 / 遮挡 / 马赛克」隐私保护区域。
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:4px;">
+                <button class="btn primary" id="btnRecQuickRegion" style="flex:1;">框选区域录屏</button>
+                <button class="btn" id="btnRecPauseCard" disabled>暂停</button>
+                <button class="btn danger" id="btnRecStopCard" disabled>停止</button>
+              </div>
+            </div>
+            <div class="card">
+              <div style="font-weight:600; font-size:12.5px;">本次录屏编码参数</div>
               <div class="field">
                 <label for="recResolution">输出清晰度 / 分辨率</label>
                 <select id="recResolution">
                   <option value="720p">720p 高清 (1280×720)</option>
                   <option value="1080p" selected>1080p 全高清 (1920×1080)</option>
-                  <option value="source">原画 (保持源/选区像素)</option>
+                  <option value="1440p">2K 超清 (2560×1440)</option>
+                  <option value="source">原画 (保持选区像素)</option>
                 </select>
               </div>
               <div class="field">
@@ -692,23 +747,9 @@
                   <option value="ultra">超清 (10.0 Mbps)</option>
                 </select>
               </div>
-              <div style="font-size:11.5px; color:var(--wb-text-muted); margin-top:4px; line-height:1.45;">
-                由 Rust 原生 <b>xcap</b> 引擎直接采集多屏像素并实时流式封装为 MJPEG AVI 视频（支持全屏蒙版选区 + 红色虚线录制框）。
-              </div>
             </div>
-
-            <div class="card" id="recRegionPresetsCard" style="display:none;">
-              <div style="font-weight:600; font-size:12.5px;">区域选区快捷比例</div>
-              <div style="font-size:11.5px; color:var(--wb-text-muted);">在右侧画面预览上直接拖拽框选需要录制的矩形区域。</div>
-              <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                <button class="btn" id="btnRecPresetCenter169">居中 16:9</button>
-                <button class="btn" id="btnRecPresetCenter43">居中 4:3</button>
-                <button class="btn" id="btnRecPresetFull">重置全屏</button>
-              </div>
-            </div>
-
             <div class="card" id="recOutputCard" style="display:none;">
-              <div style="font-weight:600; font-size:12.5px;">录制完成 (.avi)</div>
+              <div style="font-weight:600; font-size:12.5px;">最近录制完成 (.avi)</div>
               <div class="mono" style="font-size:11.5px; color:var(--wb-text-secondary); word-break:break-all;" id="recOutputInfo"></div>
               <div style="display:flex; gap:6px; flex-wrap:wrap;">
                 <button class="btn primary" id="btnSaveVideo">另存视频 (.avi)</button>
@@ -717,21 +758,55 @@
               </div>
             </div>
           </aside>
-
-          <div class="content-col">
-            <div class="stage-wrap" id="recStageWrap" style="border-radius:10px; border:1px solid var(--wb-border);">
-              <div class="canvas-shell" id="recPreviewShell" style="display:none;">
-                <canvas id="recPreviewCanvas"></canvas>
+          <div class="content-col" style="gap:12px;">
+            <div class="card">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                <div>
+                  <div style="font-weight:600; font-size:13px;">实时隐私工具：模糊 · 遮挡 · 马赛克</div>
+                  <div style="font-size:11.5px; color:var(--wb-text-muted); margin-top:2px;">
+                    录制前或录制过程中均可随时添加与删除，Rust 引擎将实时作用于录屏帧并同步显示在桌面录制框内。
+                  </div>
+                </div>
+                <button class="btn danger" id="btnClearRecMasks" disabled>清空全部</button>
               </div>
-              <video id="recPlaybackVideo" controls style="display:none; max-width:100%; max-height:calc(100vh - 200px); border-radius:8px; background:#000;"></video>
-              <div class="empty-state" id="recEmpty">
-                <div>选择桌面或窗口源后点击「刷新预览」或直接「开始录制」</div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;">
+                <button class="btn primary" id="btnRecAddBlurPick">+ 屏幕框选模糊</button>
+                <button class="btn primary" id="btnRecAddCoverPick">+ 屏幕框选遮挡</button>
+                <button class="btn" id="btnRecAddMosaicPick">+ 屏幕框选马赛克</button>
+                <div class="divider-v"></div>
+                <button class="btn" id="btnRecQuickBlur">快速添加居中模糊</button>
+                <button class="btn" id="btnRecQuickCover">快速添加居中遮挡</button>
+              </div>
+              <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding-top:6px; border-top:1px solid var(--wb-border);">
+                <div style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--wb-text-secondary);">
+                  <span>模糊 / 马赛克强度</span>
+                  <input type="range" id="recMaskStrength" min="6" max="32" value="14" style="width:110px;" />
+                  <span class="mono" id="recMaskStrengthVal" style="width:26px;">14</span>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--wb-text-secondary);">
+                  <span>遮挡颜色</span>
+                  <input type="color" id="recMaskColor" value="#0f172a" style="width:28px; height:24px; padding:1px; cursor:pointer;" />
+                  <button class="btn" data-cover-preset="#0f172a" style="padding:2px 7px; font-size:11px;">深灰</button>
+                  <button class="btn" data-cover-preset="#000000" style="padding:2px 7px; font-size:11px;">纯黑</button>
+                  <button class="btn" data-cover-preset="#ffffff" style="padding:2px 7px; font-size:11px;">纯白</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card" style="flex:1; min-height:240px;">
+              <div style="display:flex; align-items:center; justify-content:space-between;">
+                <span style="font-weight:600; font-size:12.5px;">已添加的模糊与遮挡列表</span>
+                <span class="badge mono" id="recMaskCountBadge">0 项</span>
+              </div>
+              <div id="recMasksList" style="display:flex; flex-direction:column; gap:8px; margin-top:4px;"></div>
+              <div class="empty-state" id="recMasksEmpty" style="padding:28px 16px;">
+                <div style="font-size:13px; color:var(--wb-text);">暂未添加模糊或遮挡区域</div>
+                <div style="font-size:11.5px;">点击上方「+ 屏幕框选模糊」或「+ 屏幕框选遮挡」即可直接在屏幕上拖拽划定遮挡区域，支持录制中动态增删。</div>
               </div>
             </div>
           </div>
         </div>
       </section>
-
       <!-- ==================== TAB 4: AI OCR TRANSLATE ==================== -->
       <section class="panel" id="panel-ocr">
         <div class="subbar">
@@ -804,54 +879,200 @@
         </div>
       </section>
 
-      <!-- ==================== TAB 5: HISTORY & SETTINGS ==================== -->
+      <!-- ==================== TAB 5: HISTORY ==================== -->
       <section class="panel" id="panel-history">
         <div class="subbar">
-          <span style="font-weight:600;">本地截图历史 & 默认偏好 (Rust SQLite 持久化)</span>
+          <span style="font-weight:600;">本地截图历史 (Rust SQLite 持久化)</span>
           <div style="margin-left:auto; display:flex; align-items:center; gap:6px;">
-            <button class="btn" id="btnSettingsOpenKb">管理全局快捷键</button>
-            <button class="btn" id="btnSettingsOpenAi">管理 AI 配置</button>
             <button class="btn" id="btnReloadHistory">刷新历史</button>
+            <button class="btn danger" id="btnClearHistory">清空历史</button>
           </div>
         </div>
+        <div class="content-col">
+          <div class="history-grid" id="historyGrid"></div>
+          <div class="empty-state" id="historyEmpty" style="display:none;">
+            <div>暂无历史截图，截屏、保存或拼接长图后将自动归档到这里</div>
+          </div>
+        </div>
+      </section>
 
-        <div class="split-2">
-          <aside class="side-col">
+      <!-- ==================== TAB 6: COMPLETE SETTINGS ==================== -->
+      <section class="panel" id="panel-settings">
+        <div class="subbar">
+          <span style="font-weight:600;">截图与录屏完整配置</span>
+          <div style="margin-left:auto; display:flex; align-items:center; gap:6px;">
+            <button class="btn" id="btnSettingsOpenKb">全局快捷键设置</button>
+            <button class="btn" id="btnSettingsOpenAi">obox AI 设置</button>
+            <div class="divider-v"></div>
+            <button class="btn" id="btnResetConfig">恢复默认</button>
+            <button class="btn primary" id="btnSaveConfig">保存配置</button>
+          </div>
+        </div>
+        <div class="content-col">
+          <div class="settings-grid">
+            <!-- Card 1: Capture & Save -->
             <div class="card">
-              <div style="font-weight:600;">默认导出与录制参数</div>
+              <div style="font-weight:600; font-size:13px;">截图导出与保存</div>
               <div class="field">
                 <label for="cfgImageFormat">默认截图格式</label>
                 <select id="cfgImageFormat">
-                  <option value="png">PNG (无损)</option>
-                  <option value="jpeg">JPEG (高压缩)</option>
+                  <option value="png">PNG (无损透明)</option>
+                  <option value="jpeg">JPEG (高压缩小体积)</option>
                 </select>
               </div>
+              <div class="field">
+                <label for="cfgJpegQuality">JPEG 压缩质量 (<span class="mono" id="cfgJpegQualityVal">92</span>%)</label>
+                <div class="range-row">
+                  <input type="range" id="cfgJpegQuality" min="50" max="100" value="92" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfgFileNamePrefix">截图文件名前缀</label>
+                <input type="text" id="cfgFileNamePrefix" value="screenshot" placeholder="screenshot" />
+              </div>
+              <div class="field">
+                <label for="cfgSaveDir">默认截图保存目录 (留空则每次弹窗选择)</label>
+                <div class="dir-row">
+                  <input type="text" id="cfgSaveDir" placeholder="未指定（保存时弹出文件框）" />
+                  <button class="btn" id="btnPickSaveDir">选择</button>
+                  <button class="btn" id="btnClearSaveDir">清空</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfgDefaultAction">蒙版按 Enter / 双击时的默认动作</label>
+                <select id="cfgDefaultAction">
+                  <option value="copy">完成并复制到剪贴板</option>
+                  <option value="save">弹出保存文件对话框</option>
+                  <option value="annotate">打开标注工作台</option>
+                  <option value="pin">桌面置顶贴图</option>
+                  <option value="ocr">发送至 AI OCR 翻译</option>
+                </select>
+              </div>
+              <label class="toggle-row">
+                <span>保存截图文件后同时复制到剪贴板</span>
+                <input type="checkbox" id="cfgAutoCopyOnSave" />
+              </label>
+              <label class="toggle-row">
+                <span>工作台确认选区后自动复制到剪贴板</span>
+                <input type="checkbox" id="cfgAutoCopy" />
+              </label>
+              <label class="toggle-row">
+                <span>复制/保存完成后显示桌面气泡提示</span>
+                <input type="checkbox" id="cfgShowNotification" checked />
+              </label>
+            </div>
+
+            <!-- Card 2: Overlay & Annotation Defaults -->
+            <div class="card">
+              <div style="font-weight:600; font-size:13px;">全屏蒙版与默认标注样式</div>
+              <div class="field">
+                <label for="cfgDefaultColor">默认标注画笔 / 图形 / 标数字颜色</label>
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <input type="color" id="cfgDefaultColor" value="#ef4444" style="width:36px; height:28px; padding:1px; cursor:pointer;" />
+                  <span class="mono" id="cfgDefaultColorText" style="font-size:12px; color:var(--wb-text-secondary);">#ef4444</span>
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfgDefaultStroke">默认标注线条粗细 / 标号大小</label>
+                <select id="cfgDefaultStroke">
+                  <option value="2">细 (2px)</option>
+                  <option value="3" selected>标准 (3px)</option>
+                  <option value="4">中粗 (4px)</option>
+                  <option value="7">粗 (7px)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgMaskOpacity">全屏选区蒙版背景暗度 (<span class="mono" id="cfgMaskOpacityVal">40</span>%)</label>
+                <div class="range-row">
+                  <input type="range" id="cfgMaskOpacity" min="15" max="70" value="40" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfgBlurStrength">默认模糊强度 (<span class="mono" id="cfgBlurStrengthVal">14</span> px)</label>
+                <div class="range-row">
+                  <input type="range" id="cfgBlurStrength" min="6" max="32" value="14" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfgMosaicSize">默认马赛克块大小 (<span class="mono" id="cfgMosaicSizeVal">14</span> px)</label>
+                <div class="range-row">
+                  <input type="range" id="cfgMosaicSize" min="6" max="32" value="14" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="cfgCoverColor">默认纯色遮挡块颜色</label>
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <input type="color" id="cfgCoverColor" value="#0f172a" style="width:36px; height:28px; padding:1px; cursor:pointer;" />
+                  <span class="mono" id="cfgCoverColorText" style="font-size:12px; color:var(--wb-text-secondary);">#0f172a</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Card 3: Screen Recording Settings -->
+            <div class="card">
+              <div style="font-weight:600; font-size:13px;">录屏与隐私遮挡配置</div>
               <div class="field">
                 <label for="cfgResolution">默认录屏清晰度</label>
                 <select id="cfgResolution">
                   <option value="720p">720p (1280×720)</option>
-                  <option value="1080p">1080p (1920×1080)</option>
-                  <option value="source">原画</option>
+                  <option value="1080p" selected>1080p (1920×1080)</option>
+                  <option value="1440p">2K (2560×1440)</option>
+                  <option value="source">原画 (原始像素)</option>
                 </select>
               </div>
               <div class="field">
-                <label for="cfgFps">默认录屏帧率</label>
+                <label for="cfgFps">默认录屏帧率 (FPS)</label>
                 <select id="cfgFps">
-                  <option value="15">15 fps</option>
-                  <option value="30">30 fps</option>
-                  <option value="60">60 fps</option>
+                  <option value="10">10 fps (超省体积)</option>
+                  <option value="15">15 fps (省流)</option>
+                  <option value="24" selected>24 fps (推荐)</option>
+                  <option value="30">30 fps (高帧率)</option>
                 </select>
               </div>
               <div class="field">
-                <label for="cfgBitrate">默认画质码率</label>
+                <label for="cfgBitrate">默认录屏画质码率</label>
                 <select id="cfgBitrate">
                   <option value="standard">标准 (2.5 Mbps)</option>
-                  <option value="high">高清 (5.0 Mbps)</option>
+                  <option value="high" selected>高清 (5.0 Mbps)</option>
                   <option value="ultra">超清 (10.0 Mbps)</option>
                 </select>
               </div>
               <div class="field">
-                <label for="cfgOcrLang">默认 OCR 翻译目标语言</label>
+                <label for="cfgRecSaveDir">默认录屏输出目录 (留空则存入扩展 data/recordings)</label>
+                <div class="dir-row">
+                  <input type="text" id="cfgRecSaveDir" placeholder="默认扩展数据目录" />
+                  <button class="btn" id="btnPickRecDir">选择</button>
+                  <button class="btn" id="btnClearRecDir">清空</button>
+                </div>
+              </div>
+              <label class="toggle-row">
+                <span>录屏时在桌面显示虚线录制框与实时遮挡预览</span>
+                <input type="checkbox" id="cfgShowRecBorder" checked />
+              </label>
+            </div>
+
+            <!-- Card 4: Scroll Capture, AI OCR & History -->
+            <div class="card">
+              <div style="font-weight:600; font-size:13px;">滚动长截图 · AI OCR · 历史记录</div>
+              <div class="field">
+                <label for="cfgScrollInterval">滚动截图自动连拍间隔</label>
+                <select id="cfgScrollInterval">
+                  <option value="1200">每 1.2 秒</option>
+                  <option value="1800" selected>每 1.8 秒</option>
+                  <option value="2500">每 2.5 秒</option>
+                  <option value="3500">每 3.5 秒</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgScrollOverlap">滚动拼接最大重叠搜索比例</label>
+                <select id="cfgScrollOverlap">
+                  <option value="0.55">55% (快速滚动)</option>
+                  <option value="0.72" selected>72% (标准推荐)</option>
+                  <option value="0.85">85% (精细缓慢滚动)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgOcrLang">默认 AI OCR 翻译目标语言</label>
                 <select id="cfgOcrLang">
                   <option value="简体中文">简体中文</option>
                   <option value="English">English</option>
@@ -861,18 +1082,23 @@
                   <option value="Deutsch">Deutsch</option>
                 </select>
               </div>
-              <label style="display:flex; align-items:center; gap:8px; font-size:12px; color:var(--wb-text-secondary); cursor:pointer;">
-                <input type="checkbox" id="cfgAutoCopy" />
-                <span>确认选区后自动复制到剪贴板</span>
+              <div class="field">
+                <label for="cfgOcrPrompt">默认 OCR 附加翻译提示词</label>
+                <input type="text" id="cfgOcrPrompt" placeholder="例如：保留专业术语与代码块原样" />
+              </div>
+              <label class="toggle-row">
+                <span>AI OCR 翻译完成后自动复制译文到剪贴板</span>
+                <input type="checkbox" id="cfgOcrAutoCopy" />
               </label>
-              <button class="btn primary" id="btnSaveConfig">保存配置</button>
-            </div>
-          </aside>
-
-          <div class="content-col">
-            <div class="history-grid" id="historyGrid"></div>
-            <div class="empty-state" id="historyEmpty" style="display:none;">
-              <div>暂无历史截图，保存或拼接的截图将自动归档到这里</div>
+              <div class="field">
+                <label for="cfgHistoryLimit">本地截图历史最大保留条数</label>
+                <select id="cfgHistoryLimit">
+                  <option value="20">20 条</option>
+                  <option value="40" selected>40 条</option>
+                  <option value="80">80 条</option>
+                  <option value="120">120 条</option>
+                </select>
+              </div>
             </div>
           </div>
         </div>
@@ -1005,8 +1231,10 @@
         refreshAiConfig();
       } else if (tab === 'history') {
         loadHistory();
-      } else if (tab === 'record' && !state.recPreviewImg && !state.recMediaRecorder) {
-        refreshRecordPreview();
+      } else if (tab === 'settings') {
+        loadConfig();
+      } else if (tab === 'record') {
+        refreshRecordingMasksAndStatus();
       }
     }
 
@@ -2013,6 +2241,9 @@
 
     $('btnCaptureNow').addEventListener('click', triggerCaptureNow);
     $('btnQuickCapture').addEventListener('click', triggerOverlayCapture);
+    if ($('btnEmptyOverlayCapture')) {
+      $('btnEmptyOverlayCapture').addEventListener('click', triggerOverlayCapture);
+    }
     $('btnRefreshSources').addEventListener('click', async () => {
       await refreshSources();
       showToast('已刷新屏幕与窗口源');
@@ -2233,153 +2464,13 @@
       saveImageToFile(state.scrollStitchedUrl, 'scroll', sz.width, sz.height);
     });
 
-    // ==================== TAB 3: NATIVE RUST MULTI-SCREEN & REGION RECORDING ====================
-    const recCanvas = $('recPreviewCanvas');
-    const recCtx = recCanvas.getContext('2d');
+    // ==================== TAB 3: NATIVE RUST RECORDING CONTROLS & LIVE PRIVACY MASKS ====================
     state.recNativeActive = false;
     state.recNativePaused = false;
     state.recPollTimer = null;
     state.recSelection = null;
     state.recOutputFilePath = '';
-
-    function setRecMode(mode) {
-      state.recMode = mode;
-      $('btnRecModeFull').classList.toggle('active-tool', mode === 'full');
-      $('btnRecModeRegion').classList.toggle('active-tool', mode === 'region');
-      $('recRegionPresetsCard').style.display = mode === 'region' ? 'flex' : 'none';
-      if (mode === 'full') {
-        state.recSelection = null;
-        $('recRegionBadge').textContent = $('recordSourceSelect').value === 'all' ? '全部屏幕拼接录制' : '整屏录制';
-      } else if (state.recSelection && state.recSelection.bounds) {
-        const b = state.recSelection.bounds;
-        $('recRegionBadge').textContent = `蒙版选区 ${b.width}×${b.height}`;
-      } else {
-        $('recRegionBadge').textContent = '待框选录制区域';
-      }
-      renderRecordPreview();
-    }
-
-    function renderRecordPreview() {
-      const img = state.recPreviewImg;
-      if (!img) return;
-      const maxW = Math.max(360, $('recStageWrap').clientWidth - 40);
-      const maxH = Math.max(240, $('recStageWrap').clientHeight - 40);
-      const scale = Math.min(1, maxW / img.naturalWidth, maxH / img.naturalHeight);
-      const cw = Math.max(1, Math.round(img.naturalWidth * scale));
-      const ch = Math.max(1, Math.round(img.naturalHeight * scale));
-      recCanvas.width = cw;
-      recCanvas.height = ch;
-      recCtx.clearRect(0, 0, cw, ch);
-      recCtx.drawImage(img, 0, 0, cw, ch);
-      $('recEmpty').style.display = 'none';
-      $('recPlaybackVideo').style.display = 'none';
-      $('recPreviewShell').style.display = 'inline-block';
-
-      if (state.recMode === 'region' && !state.recSelection && state.recRegion) {
-        const r = state.recRegion;
-        const rx = Math.round(r.x * cw);
-        const ry = Math.round(r.y * ch);
-        const rw = Math.round(r.w * cw);
-        const rh = Math.round(r.h * ch);
-        recCtx.save();
-        recCtx.fillStyle = 'rgba(0,0,0,0.45)';
-        recCtx.fillRect(0, 0, cw, ch);
-        recCtx.clearRect(rx, ry, rw, rh);
-        recCtx.drawImage(img, r.x * img.naturalWidth, r.y * img.naturalHeight, r.w * img.naturalWidth, r.h * img.naturalHeight, rx, ry, rw, rh);
-        recCtx.strokeStyle = '#ef4444';
-        recCtx.lineWidth = 2;
-        recCtx.setLineDash([6, 4]);
-        recCtx.strokeRect(rx + 1, ry + 1, rw - 2, rh - 2);
-        recCtx.restore();
-        const pxW = Math.round(r.w * img.naturalWidth);
-        const pxH = Math.round(r.h * img.naturalHeight);
-        $('recRegionBadge').textContent = `选区 ${pxW}×${pxH}`;
-      }
-    }
-
-    async function refreshRecordPreview() {
-      try {
-        const res = await captureSingleFrame($('recordSourceSelect').value, state.recSelection || null);
-        const img = await loadImage(res.dataUrl);
-        state.recPreviewImg = img;
-        renderRecordPreview();
-      } catch (e) {
-        showToast('刷新录屏预览失败: ' + (e.message || e));
-      }
-    }
-
-    async function pickRecordRegionWithOverlay() {
-      try {
-        if (obox && obox.env && obox.env.selectScreenRegion) {
-          const sel = await obox.env.selectScreenRegion({ mode: 'record' });
-          if (!sel || sel.canceled || !sel.ok) {
-            showToast('已取消区域框选');
-            return false;
-          }
-          state.recSelection = sel;
-          setRecMode('region');
-          await startScreenRecording();
-          return true;
-        }
-      } catch (e) {
-        showToast('全屏蒙版选区失败: ' + (e.message || e));
-      }
-      return false;
-    }
-
-    $('btnRecModeFull').addEventListener('click', () => setRecMode('full'));
-    $('btnRecModeRegion').addEventListener('click', async () => {
-      const started = await pickRecordRegionWithOverlay();
-      if (!started) setRecMode('region');
-    });
-    $('btnRecordRefreshPreview').addEventListener('click', refreshRecordPreview);
-    $('recordSourceSelect').addEventListener('change', () => {
-      state.recSelection = null;
-      if (state.recMode === 'full') setRecMode('full');
-      refreshRecordPreview();
-    });
-
-    $('btnRecPresetCenter169').addEventListener('click', () => {
-      state.recSelection = null;
-      state.recRegion = { x: 0.15, y: 0.15, w: 0.7, h: 0.7 };
-      renderRecordPreview();
-    });
-    $('btnRecPresetCenter43').addEventListener('click', () => {
-      state.recSelection = null;
-      state.recRegion = { x: 0.2, y: 0.15, w: 0.6, h: 0.7 };
-      renderRecordPreview();
-    });
-    $('btnRecPresetFull').addEventListener('click', () => {
-      state.recSelection = null;
-      state.recRegion = { x: 0, y: 0, w: 1, h: 1 };
-      setRecMode('full');
-    });
-
-    // Optional drag-select on preview canvas fallback
-    recCanvas.addEventListener('mousedown', (ev) => {
-      if (state.recMode !== 'region' || state.recNativeActive) return;
-      state.recSelection = null;
-      const rect = recCanvas.getBoundingClientRect();
-      const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-      const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-      state.recDragStart = { x: nx, y: ny };
-    });
-    window.addEventListener('mousemove', (ev) => {
-      if (!state.recDragStart) return;
-      const rect = recCanvas.getBoundingClientRect();
-      const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-      const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-      state.recRegion = {
-        x: Math.min(state.recDragStart.x, nx),
-        y: Math.min(state.recDragStart.y, ny),
-        w: Math.max(0.05, Math.abs(nx - state.recDragStart.x)),
-        h: Math.max(0.05, Math.abs(ny - state.recDragStart.y)),
-      };
-      renderRecordPreview();
-    });
-    window.addEventListener('mouseup', () => {
-      state.recDragStart = null;
-    });
+    state.recMasks = [];
 
     function formatElapsed(ms) {
       const sec = Math.max(0, Math.floor(ms / 1000));
@@ -2393,9 +2484,111 @@
       state.recNativePaused = paused;
       $('recLiveBadge').style.display = recording ? 'inline-flex' : 'none';
       $('btnStartRecord').style.display = recording ? 'none' : 'inline-flex';
+      $('btnRecModeRegion').disabled = recording;
+      $('btnRecQuickRegion').disabled = recording;
       $('btnPauseRecord').style.display = recording ? 'inline-flex' : 'none';
-      $('btnPauseRecord').textContent = paused ? '继续' : '暂停';
+      $('btnPauseRecord').textContent = paused ? '继续录制' : '暂停录制';
       $('btnStopRecord').style.display = recording ? 'inline-flex' : 'none';
+      $('btnRecPauseCard').disabled = !recording;
+      $('btnRecPauseCard').textContent = paused ? '继续' : '暂停';
+      $('btnRecStopCard').disabled = !recording;
+      const stTag = $('recStateTag');
+      if (!recording) {
+        stTag.textContent = '待机';
+        stTag.className = 'badge mono';
+      } else if (paused) {
+        stTag.textContent = '已暂停';
+        stTag.className = 'badge warn mono';
+      } else {
+        stTag.textContent = '录制中';
+        stTag.className = 'badge rec mono';
+      }
+      const dot = $('recPulseDot');
+      if (dot) dot.style.animationPlayState = paused ? 'paused' : 'running';
+    }
+
+    function renderRecordingMasksList(masks) {
+      state.recMasks = Array.isArray(masks) ? masks : [];
+      const listEl = $('recMasksList');
+      const emptyEl = $('recMasksEmpty');
+      const countBadge = $('recMaskCountBadge');
+      const clearBtn = $('btnClearRecMasks');
+      listEl.innerHTML = '';
+      countBadge.textContent = `${state.recMasks.length} 项`;
+      clearBtn.disabled = state.recMasks.length === 0;
+      if (state.recMasks.length === 0) {
+        emptyEl.style.display = 'flex';
+        return;
+      }
+      emptyEl.style.display = 'none';
+      const kindMap = { blur: '模糊', cover: '遮挡', mosaic: '马赛克' };
+      state.recMasks.forEach((m, idx) => {
+        const row = document.createElement('div');
+        row.className = 'mask-item' + (m.enabled === false ? ' disabled' : '');
+        const pct = (v) => Math.round((Number(v) || 0) * 100);
+        const kLabel = kindMap[m.kind] || '模糊';
+        const swatchHtml = m.kind === 'cover'
+          ? `<input type="color" data-act="color" value="${escapeHtml(m.color || '#0f172a')}" title="修改遮挡颜色" style="width:26px; height:22px; padding:1px; cursor:pointer;" />`
+          : `<label style="display:inline-flex; align-items:center; gap:4px; font-size:11px; color:var(--wb-text-secondary);">强度 <input type="range" data-act="strength" min="6" max="32" value="${m.strength || 14}" style="width:72px;" /><span class="mono">${m.strength || 14}</span></label>`;
+        row.innerHTML = `
+          <div style="display:flex; align-items:center; gap:8px; min-width:180px;">
+            <input type="checkbox" data-act="toggle" ${m.enabled !== false ? 'checked' : ''} title="启用 / 临时隐藏" style="cursor:pointer;" />
+            <span class="badge">${idx + 1}. ${kLabel}</span>
+            <span class="mono" style="font-size:11px; color:var(--wb-text-muted);">
+              X:${pct(m.x)}% Y:${pct(m.y)}% · ${pct(m.width)}%×${pct(m.height)}%
+            </span>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px;">
+            ${swatchHtml}
+            <button class="btn danger" data-act="remove" style="padding:3px 9px; font-size:11.5px;">删除</button>
+          </div>
+        `;
+        row.querySelector('[data-act="toggle"]').addEventListener('change', async (e) => {
+          const res = await execCmd('screenshots.updateRecordingMask', { id: m.id, enabled: e.target.checked }).catch(() => null);
+          if (res && res.ok) renderRecordingMasksList(res.masks);
+        });
+        const strInput = row.querySelector('[data-act="strength"]');
+        if (strInput) {
+          strInput.addEventListener('change', async (e) => {
+            const val = Number(e.target.value) || 14;
+            const res = await execCmd('screenshots.updateRecordingMask', { id: m.id, strength: val }).catch(() => null);
+            if (res && res.ok) renderRecordingMasksList(res.masks);
+          });
+        }
+        const colInput = row.querySelector('[data-act="color"]');
+        if (colInput) {
+          colInput.addEventListener('change', async (e) => {
+            const res = await execCmd('screenshots.updateRecordingMask', { id: m.id, color: e.target.value }).catch(() => null);
+            if (res && res.ok) renderRecordingMasksList(res.masks);
+          });
+        }
+        row.querySelector('[data-act="remove"]').addEventListener('click', async () => {
+          const res = await execCmd('screenshots.removeRecordingMask', { id: m.id }).catch(() => null);
+          if (res && res.ok) {
+            renderRecordingMasksList(res.masks);
+            showToast('已删除遮挡/模糊区域');
+          }
+        });
+        listEl.appendChild(row);
+      });
+    }
+
+    async function refreshRecordingMasksAndStatus() {
+      try {
+        const st = await execCmd('screenshots.recordingStatus');
+        if (st && Array.isArray(st.masks)) {
+          renderRecordingMasksList(st.masks);
+        }
+        if (st && st.recording) {
+          updateRecControlsUi(true, Boolean(st.paused));
+          const mb = ((st.bytesWritten || 0) / (1024 * 1024)).toFixed(2);
+          $('recTimerText').textContent = `${formatElapsed(st.durationMs || 0)} · ${st.frameCount || 0}f · ${mb}MB`;
+          $('recRegionBadge').textContent = `${st.width}×${st.height} @ ${st.fps}fps`;
+          if (!state.recPollTimer) startRecordingPoller();
+        } else {
+          updateRecControlsUi(false, false);
+        }
+      } catch {}
     }
 
     function stopRecordingPoller() {
@@ -2418,24 +2611,14 @@
           updateRecControlsUi(true, Boolean(st.paused));
           const mb = ((st.bytesWritten || 0) / (1024 * 1024)).toFixed(2);
           $('recTimerText').textContent = `${formatElapsed(st.durationMs || 0)} · ${st.frameCount || 0}f · ${mb}MB`;
-          if (st.previewDataUrl) {
-            const img = await loadImage(st.previewDataUrl);
-            state.recPreviewImg = img;
-            $('recEmpty').style.display = 'none';
-            $('recPlaybackVideo').style.display = 'none';
-            $('recPreviewShell').style.display = 'inline-block';
-            const maxW = Math.max(360, $('recStageWrap').clientWidth - 40);
-            const maxH = Math.max(240, $('recStageWrap').clientHeight - 40);
-            const scale = Math.min(1, maxW / img.naturalWidth, maxH / img.naturalHeight);
-            recCanvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-            recCanvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-            recCtx.clearRect(0, 0, recCanvas.width, recCanvas.height);
-            recCtx.drawImage(img, 0, 0, recCanvas.width, recCanvas.height);
+          $('recRegionBadge').textContent = `${st.width}×${st.height} @ ${st.fps}fps`;
+          if (Array.isArray(st.masks) && st.masks.length !== state.recMasks.length) {
+            renderRecordingMasksList(st.masks);
           }
         } catch {}
       };
       pollOnce();
-      state.recPollTimer = setInterval(pollOnce, 450);
+      state.recPollTimer = setInterval(pollOnce, 600);
     }
 
     async function startScreenRecording() {
@@ -2444,13 +2627,7 @@
         const resolution = $('recResolution').value || '1080p';
         const fps = Number($('recFps').value) || 24;
         const bitrateMode = $('recBitrate').value || 'high';
-
-        let payload = {
-          resolution,
-          fps,
-          bitrateMode,
-        };
-
+        let payload = { resolution, fps, bitrateMode };
         if (state.recSelection) {
           payload = {
             ...payload,
@@ -2464,30 +2641,18 @@
         } else {
           const base = buildCapturePayloadFromSourceVal($('recordSourceSelect').value);
           payload = { ...payload, ...base };
-          if (state.recMode === 'region' && state.recRegion && !base.allMonitors) {
-            const mon = (state.monitors || []).find((m) => m.index === base.monitorIndex) || (state.monitors || [])[0];
-            if (mon) {
-              const r = state.recRegion;
-              payload.displayBounds = { x: mon.x, y: mon.y, width: mon.width, height: mon.height };
-              payload.localBounds = {
-                x: Math.round(r.x * mon.width),
-                y: Math.round(r.y * mon.height),
-                width: Math.max(16, Math.round(r.w * mon.width)),
-                height: Math.max(16, Math.round(r.h * mon.height)),
-              };
-            }
-          }
         }
-
         $('btnStartRecord').disabled = true;
         const res = await execCmd('screenshots.startRecording', payload);
         if (!res || !res.ok) {
           throw new Error((res && res.error) || 'Rust 录屏启动失败');
         }
         $('recOutputCard').style.display = 'none';
+        $('recRegionBadge').textContent = `${res.width}×${res.height} @ ${res.fps}fps`;
+        if (Array.isArray(res.masks)) renderRecordingMasksList(res.masks);
         updateRecControlsUi(true, false);
         startRecordingPoller();
-        showToast(`Rust 原生录屏已开始 (${res.width}×${res.height} @ ${res.fps}fps)`);
+        showToast(`录屏已开始 (${res.width}×${res.height} @ ${res.fps}fps)，可随时暂停或添加模糊/遮挡`);
       } catch (e) {
         showToast('启动录屏失败: ' + (e.message || e));
       } finally {
@@ -2495,8 +2660,28 @@
       }
     }
 
-    $('btnStartRecord').addEventListener('click', startScreenRecording);
-    $('btnPauseRecord').addEventListener('click', async () => {
+    async function pickRecordRegionWithOverlay() {
+      try {
+        if (obox && obox.env && obox.env.selectScreenRegion) {
+          const sel = await obox.env.selectScreenRegion({
+            mode: 'record',
+            maskOpacity: state.config.maskOpacity || 0.4,
+          });
+          if (!sel || sel.canceled || !sel.ok) {
+            showToast('已取消区域框选');
+            return false;
+          }
+          state.recSelection = sel;
+          await startScreenRecording();
+          return true;
+        }
+      } catch (e) {
+        showToast('全屏蒙版选区失败: ' + (e.message || e));
+      }
+      return false;
+    }
+
+    async function togglePauseRecording() {
       if (!state.recNativeActive) return;
       if (!state.recNativePaused) {
         await execCmd('screenshots.pauseRecording').catch(() => {});
@@ -2507,19 +2692,21 @@
         updateRecControlsUi(true, false);
         showToast('录屏已继续');
       }
-    });
-    $('btnStopRecord').addEventListener('click', async () => {
+    }
+
+    async function stopActiveRecording() {
       if (!state.recNativeActive) return;
       try {
         stopRecordingPoller();
         const res = await execCmd('screenshots.stopRecording');
         updateRecControlsUi(false, false);
+        state.recSelection = null;
+        $('recRegionBadge').textContent = '未开始录制';
         if (res && res.ok) {
           state.recOutputFilePath = res.filePath || '';
           const mb = ((res.fileSizeBytes || 0) / (1024 * 1024)).toFixed(2);
           const sec = ((res.durationMs || 0) / 1000).toFixed(1);
-          $('recOutputInfo').textContent = `${res.width}×${res.height} · ${res.frameCount} 帧 · ${sec}s · ${mb} MB (MJPEG AVI)
-${state.recOutputFilePath}`;
+          $('recOutputInfo').textContent = `${res.width}×${res.height} · ${res.frameCount} 帧 · ${sec}s · ${mb} MB (MJPEG AVI)\n${state.recOutputFilePath}`;
           $('recOutputCard').style.display = 'flex';
           showToast('录屏已保存完成，可直接播放或另存');
         } else {
@@ -2529,6 +2716,68 @@ ${state.recOutputFilePath}`;
         updateRecControlsUi(false, false);
         showToast('停止录屏失败: ' + (e.message || e));
       }
+    }
+
+    async function pickMaskOnScreen(kind) {
+      try {
+        const strength = Number($('recMaskStrength').value) || 14;
+        const color = $('recMaskColor').value || '#0f172a';
+        const res = await execCmd('screenshots.pickRecordingMask', { kind, strength, color });
+        if (res && res.canceled) return;
+        if (res && res.ok) {
+          renderRecordingMasksList(res.masks);
+          showToast(kind === 'cover' ? '已添加遮挡区域' : kind === 'mosaic' ? '已添加马赛克区域' : '已添加模糊区域');
+        } else {
+          showToast('添加失败: ' + ((res && res.error) || '请重试'));
+        }
+      } catch (e) {
+        showToast('框选遮挡区域失败: ' + (e.message || e));
+      }
+    }
+
+    async function addQuickCenterMask(kind) {
+      const offset = (state.recMasks.length % 4) * 0.05;
+      const res = await execCmd('screenshots.addRecordingMask', {
+        kind,
+        x: Math.min(0.6, 0.3 + offset),
+        y: Math.min(0.6, 0.32 + offset),
+        width: 0.3,
+        height: 0.18,
+        strength: Number($('recMaskStrength').value) || 14,
+        color: $('recMaskColor').value || '#0f172a',
+      }).catch(() => null);
+      if (res && res.ok) {
+        renderRecordingMasksList(res.masks);
+        showToast(kind === 'cover' ? '已添加居中遮挡块' : '已添加居中模糊区域');
+      }
+    }
+
+    $('btnRecModeRegion').addEventListener('click', pickRecordRegionWithOverlay);
+    $('btnRecQuickRegion').addEventListener('click', pickRecordRegionWithOverlay);
+    $('btnStartRecord').addEventListener('click', () => { state.recSelection = null; startScreenRecording(); });
+    $('btnPauseRecord').addEventListener('click', togglePauseRecording);
+    $('btnRecPauseCard').addEventListener('click', togglePauseRecording);
+    $('btnStopRecord').addEventListener('click', stopActiveRecording);
+    $('btnRecStopCard').addEventListener('click', stopActiveRecording);
+    $('btnRecAddBlurPick').addEventListener('click', () => pickMaskOnScreen('blur'));
+    $('btnRecAddCoverPick').addEventListener('click', () => pickMaskOnScreen('cover'));
+    $('btnRecAddMosaicPick').addEventListener('click', () => pickMaskOnScreen('mosaic'));
+    $('btnRecQuickBlur').addEventListener('click', () => addQuickCenterMask('blur'));
+    $('btnRecQuickCover').addEventListener('click', () => addQuickCenterMask('cover'));
+    $('btnClearRecMasks').addEventListener('click', async () => {
+      const res = await execCmd('screenshots.clearRecordingMasks').catch(() => null);
+      if (res && res.ok) {
+        renderRecordingMasksList(res.masks);
+        showToast('已清空全部模糊与遮挡区域');
+      }
+    });
+    $('recMaskStrength').addEventListener('input', (e) => {
+      $('recMaskStrengthVal').textContent = e.target.value;
+    });
+    document.querySelectorAll('[data-cover-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        $('recMaskColor').value = btn.dataset.coverPreset;
+      });
     });
 
     $('btnSaveVideo').addEventListener('click', async () => {
@@ -2542,7 +2791,6 @@ ${state.recOutputFilePath}`;
         showToast('另存视频失败: ' + (e.message || e));
       }
     });
-
     if ($('btnOpenVideoFile')) {
       $('btnOpenVideoFile').addEventListener('click', async () => {
         if (!state.recOutputFilePath) return;
@@ -2704,21 +2952,65 @@ ${state.recOutputFilePath}`;
       showToast('已复制翻译结果');
     });
 
-    // ==================== TAB 5: CONFIG & HISTORY ====================
+    // ==================== TAB 5 & 6: HISTORY & COMPLETE CONFIG ====================
     function applyConfigToUi(cfg) {
       state.config = { ...state.config, ...cfg };
-      $('cfgImageFormat').value = state.config.imageFormat || 'png';
-      $('cfgResolution').value = state.config.resolution || '1080p';
-      $('cfgFps').value = String(state.config.fps || 30);
-      $('cfgBitrate').value = state.config.bitrateMode || 'high';
-      $('cfgOcrLang').value = state.config.ocrTargetLang || '简体中文';
-      $('cfgAutoCopy').checked = Boolean(state.config.autoCopyOnCapture);
+      const c = state.config;
+      const jpegQ = c.jpegQuality > 1 ? Math.round(c.jpegQuality) : Math.round((c.jpegQuality || 0.92) * 100);
+      const maskOpPct = Math.round(((c.maskOpacity != null ? c.maskOpacity : 0.4) * 100));
 
-      $('recResolution').value = state.config.resolution || '1080p';
-      $('recFps').value = String(state.config.fps || 30);
-      $('recBitrate').value = state.config.bitrateMode || 'high';
-      $('ocrTargetLang').value = state.config.ocrTargetLang || '简体中文';
-      $('scrollIntervalSelect').value = String(state.config.scrollIntervalMs || 1800);
+      $('cfgImageFormat').value = c.imageFormat || 'png';
+      $('cfgJpegQuality').value = String(Math.min(100, Math.max(50, jpegQ)));
+      $('cfgJpegQualityVal').textContent = $('cfgJpegQuality').value;
+      $('cfgFileNamePrefix').value = c.fileNamePrefix || 'screenshot';
+      $('cfgSaveDir').value = c.saveDirectory || '';
+      $('cfgDefaultAction').value = c.defaultCaptureAction || 'copy';
+      $('cfgAutoCopyOnSave').checked = Boolean(c.autoCopyOnSave);
+      $('cfgAutoCopy').checked = Boolean(c.autoCopyOnCapture);
+      $('cfgShowNotification').checked = c.showNotification !== false;
+
+      $('cfgDefaultColor').value = c.defaultColor || '#ef4444';
+      $('cfgDefaultColorText').textContent = $('cfgDefaultColor').value;
+      $('cfgDefaultStroke').value = String(c.defaultStrokeWidth || 3);
+      $('cfgMaskOpacity').value = String(Math.min(70, Math.max(15, maskOpPct)));
+      $('cfgMaskOpacityVal').textContent = $('cfgMaskOpacity').value;
+      $('cfgBlurStrength').value = String(c.blurStrength || 14);
+      $('cfgBlurStrengthVal').textContent = $('cfgBlurStrength').value;
+      $('cfgMosaicSize').value = String(c.mosaicBlockSize || 14);
+      $('cfgMosaicSizeVal').textContent = $('cfgMosaicSize').value;
+      $('cfgCoverColor').value = c.coverColor || '#0f172a';
+      $('cfgCoverColorText').textContent = $('cfgCoverColor').value;
+
+      $('cfgResolution').value = c.resolution || '1080p';
+      $('cfgFps').value = String(c.fps || 24);
+      $('cfgBitrate').value = c.bitrateMode || 'high';
+      $('cfgRecSaveDir').value = c.recordingSaveDirectory || '';
+      $('cfgShowRecBorder').checked = c.showRecordingBorder !== false;
+
+      $('cfgScrollInterval').value = String(c.scrollIntervalMs || 1800);
+      $('cfgScrollOverlap').value = String(c.scrollMaxOverlap || 0.72);
+      $('cfgOcrLang').value = c.ocrTargetLang || '简体中文';
+      $('cfgOcrPrompt').value = c.ocrCustomPrompt || '';
+      $('cfgOcrAutoCopy').checked = Boolean(c.ocrAutoCopy);
+      $('cfgHistoryLimit').value = String(c.historyLimit || 40);
+
+      // Sync live workspace controls immediately
+      $('recResolution').value = c.resolution || '1080p';
+      $('recFps').value = String(c.fps || 24);
+      $('recBitrate').value = c.bitrateMode || 'high';
+      $('recMaskStrength').value = String(c.blurStrength || 14);
+      $('recMaskStrengthVal').textContent = String(c.blurStrength || 14);
+      $('recMaskColor').value = c.coverColor || '#0f172a';
+      $('ocrTargetLang').value = c.ocrTargetLang || '简体中文';
+      if (c.ocrCustomPrompt && !$('ocrExtraHint').value) {
+        $('ocrExtraHint').value = c.ocrCustomPrompt;
+      }
+      $('scrollIntervalSelect').value = String(c.scrollIntervalMs || 1800);
+      if (c.defaultColor) state.color = c.defaultColor;
+      if (c.defaultStrokeWidth) {
+        state.strokeWidth = Number(c.defaultStrokeWidth) || 4;
+        if ($('strokeWidthSelect')) $('strokeWidthSelect').value = String(state.strokeWidth);
+      }
     }
 
     async function loadConfig() {
@@ -2730,21 +3022,82 @@ ${state.recOutputFilePath}`;
       } catch {}
     }
 
+    function bindRangeLabel(rangeId, labelId) {
+      $(rangeId).addEventListener('input', (e) => {
+        $(labelId).textContent = e.target.value;
+      });
+    }
+    bindRangeLabel('cfgJpegQuality', 'cfgJpegQualityVal');
+    bindRangeLabel('cfgMaskOpacity', 'cfgMaskOpacityVal');
+    bindRangeLabel('cfgBlurStrength', 'cfgBlurStrengthVal');
+    bindRangeLabel('cfgMosaicSize', 'cfgMosaicSizeVal');
+    $('cfgDefaultColor').addEventListener('input', (e) => { $('cfgDefaultColorText').textContent = e.target.value; });
+    $('cfgCoverColor').addEventListener('input', (e) => { $('cfgCoverColorText').textContent = e.target.value; });
+
+    $('btnPickSaveDir').addEventListener('click', async () => {
+      const res = await execCmd('screenshots.pickDirectory', {
+        title: '选择默认截图保存目录',
+        defaultPath: $('cfgSaveDir').value,
+      }).catch(() => null);
+      if (res && res.ok && res.path) $('cfgSaveDir').value = res.path;
+    });
+    $('btnClearSaveDir').addEventListener('click', () => { $('cfgSaveDir').value = ''; });
+
+    $('btnPickRecDir').addEventListener('click', async () => {
+      const res = await execCmd('screenshots.pickDirectory', {
+        title: '选择默认录屏输出目录',
+        defaultPath: $('cfgRecSaveDir').value,
+      }).catch(() => null);
+      if (res && res.ok && res.path) $('cfgRecSaveDir').value = res.path;
+    });
+    $('btnClearRecDir').addEventListener('click', () => { $('cfgRecSaveDir').value = ''; });
+
     $('btnSaveConfig').addEventListener('click', async () => {
       const patch = {
         imageFormat: $('cfgImageFormat').value,
-        resolution: $('cfgResolution').value,
-        fps: Number($('cfgFps').value) || 30,
-        bitrateMode: $('cfgBitrate').value,
-        ocrTargetLang: $('cfgOcrLang').value,
+        jpegQuality: Number($('cfgJpegQuality').value) || 92,
+        fileNamePrefix: $('cfgFileNamePrefix').value.trim() || 'screenshot',
+        saveDirectory: $('cfgSaveDir').value.trim(),
+        defaultCaptureAction: $('cfgDefaultAction').value || 'copy',
+        autoCopyOnSave: $('cfgAutoCopyOnSave').checked,
         autoCopyOnCapture: $('cfgAutoCopy').checked,
+        showNotification: $('cfgShowNotification').checked,
+        defaultColor: $('cfgDefaultColor').value || '#ef4444',
+        defaultStrokeWidth: Number($('cfgDefaultStroke').value) || 3,
+        maskOpacity: Math.max(0.15, Math.min(0.7, (Number($('cfgMaskOpacity').value) || 40) / 100)),
+        blurStrength: Number($('cfgBlurStrength').value) || 14,
+        mosaicBlockSize: Number($('cfgMosaicSize').value) || 14,
+        coverColor: $('cfgCoverColor').value || '#0f172a',
+        resolution: $('cfgResolution').value,
+        fps: Number($('cfgFps').value) || 24,
+        bitrateMode: $('cfgBitrate').value,
+        recordingSaveDirectory: $('cfgRecSaveDir').value.trim(),
+        showRecordingBorder: $('cfgShowRecBorder').checked,
+        scrollIntervalMs: Number($('cfgScrollInterval').value) || 1800,
+        scrollMaxOverlap: Number($('cfgScrollOverlap').value) || 0.72,
+        ocrTargetLang: $('cfgOcrLang').value,
+        ocrCustomPrompt: $('cfgOcrPrompt').value.trim(),
+        ocrAutoCopy: $('cfgOcrAutoCopy').checked,
+        historyLimit: Number($('cfgHistoryLimit').value) || 40,
       };
       applyConfigToUi(patch);
       try {
         await execCmd('screenshots.saveConfig', patch);
-        showToast('配置已保存到本地数据库');
+        showToast('配置已保存并立即生效');
       } catch {
         showToast('配置已更新');
+      }
+    });
+
+    $('btnResetConfig').addEventListener('click', async () => {
+      try {
+        const res = await execCmd('screenshots.resetConfig');
+        if (res && res.ok && res.config) {
+          applyConfigToUi(res.config);
+          showToast('已恢复全部默认配置');
+        }
+      } catch {
+        showToast('恢复默认配置失败');
       }
     });
 
@@ -2754,12 +3107,11 @@ ${state.recOutputFilePath}`;
       grid.innerHTML = '';
       let items = [];
       try {
-        const res = await execCmd('screenshots.getHistory', { limit: 40 });
+        const res = await execCmd('screenshots.getHistory', { limit: state.config.historyLimit || 40 });
         if (res && res.ok && Array.isArray(res.items)) {
           items = res.items;
         }
       } catch {}
-
       if (items.length === 0) {
         empty.style.display = 'flex';
         return;
@@ -2797,8 +3149,12 @@ ${state.recOutputFilePath}`;
         grid.appendChild(card);
       }
     }
-
     $('btnReloadHistory').addEventListener('click', loadHistory);
+    $('btnClearHistory').addEventListener('click', async () => {
+      await execCmd('screenshots.clearHistory').catch(() => {});
+      loadHistory();
+      showToast('已清空本地截图历史');
+    });
 
     // ==================== PENDING ACTION HANDLER (GLOBAL HOTKEY / TRAY / OVERLAY) ====================
     async function checkPendingAction() {
@@ -2838,15 +3194,12 @@ ${state.recOutputFilePath}`;
           switchTab('record');
           if (pending.selection) {
             state.recSelection = pending.selection;
-            setRecMode('region');
           }
-          updateRecControlsUi(true, false);
-          startRecordingPoller();
-          showToast('Rust 原生录屏正在进行中');
+          await refreshRecordingMasksAndStatus();
+          showToast('录屏进行中，可随时暂停、停止或添加模糊/遮挡');
         } else if (action === 'record-screen') {
           switchTab('record');
-          setRecMode('full');
-          await refreshRecordPreview();
+          await refreshRecordingMasksAndStatus();
         } else if (action === 'record-region') {
           switchTab('record');
           await pickRecordRegionWithOverlay();
