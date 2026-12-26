@@ -1621,7 +1621,7 @@ fn encode_rgb_to_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8, out: &mut Vec<u8>
 struct RecordingAnnotationLayer {
     id: String,
     label: String,
-    frame: RgbaFrame,
+    frame: Arc<RgbaFrame>,
     data_url: String,
 }
 
@@ -6672,7 +6672,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                 };
                 let sel = obox_c
                     .env
-                    .select_screen_region(Some(json!({
+                    .select_screen_region(json!({
                         "mode": "rec-annotate",
                         "maskOpacity": 0.12,
                         "initialBounds": {
@@ -6681,7 +6681,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                             "width": b.width,
                             "height": b.height
                         }
-                    })))
+                    }))
                     .map_err(|e| format!("打开录屏标注蒙版失败: {e}"))?;
                 if sel.get("canceled").and_then(Value::as_bool).unwrap_or(false)
                     || !sel.get("ok").and_then(Value::as_bool).unwrap_or(false)
@@ -6711,6 +6711,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                                     height: h,
                                     strength,
                                     color,
+                                    label: String::new(),
                                     enabled: true,
                                 })
                             })
@@ -6733,7 +6734,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                         let layer = RecordingAnnotationLayer {
                             id: format!("rec-ann-{}", now_ms()),
                             label: format!("录屏标注 {}×{}", overlay_frame.width, overlay_frame.height),
-                            frame: overlay_frame,
+                            frame: Arc::new(overlay_frame),
                             data_url: overlay_url.to_string(),
                         };
                         let _ = mutate_annotations(&obox_c, |list| {
