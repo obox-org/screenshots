@@ -356,6 +356,400 @@
           }
         ]
       }
+    ],
+    "settings": [
+      {
+        "key": "screenshots.imageFormat",
+        "section": "extensions",
+        "title": "默认截图格式",
+        "description": "保存截图文件时默认使用的图片格式",
+        "type": "select",
+        "defaultValue": "png",
+        "options": [
+          {
+            "value": "png",
+            "label": "PNG (无损透明)"
+          },
+          {
+            "value": "jpeg",
+            "label": "JPEG (高压缩小体积)"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.jpegQuality",
+        "section": "extensions",
+        "title": "JPEG 压缩质量 (%)",
+        "description": "使用 JPEG 格式保存截图时的压缩画质百分比",
+        "type": "number",
+        "defaultValue": 92,
+        "min": 50,
+        "max": 100,
+        "step": 1
+      },
+      {
+        "key": "screenshots.fileNamePrefix",
+        "section": "extensions",
+        "title": "截图文件名前缀",
+        "description": "保存截图时自动生成文件名的前缀",
+        "type": "string",
+        "defaultValue": "screenshot",
+        "placeholder": "screenshot"
+      },
+      {
+        "key": "screenshots.saveDirectory",
+        "section": "extensions",
+        "title": "默认截图保存目录",
+        "description": "留空则每次保存时弹出文件选择框",
+        "type": "directory",
+        "defaultValue": "",
+        "placeholder": "未指定（保存时弹出文件框）"
+      },
+      {
+        "key": "screenshots.defaultCaptureAction",
+        "section": "extensions",
+        "title": "蒙版确认默认动作",
+        "description": "在全屏截图蒙版中按 Enter 或双击选区时执行的默认动作",
+        "type": "select",
+        "defaultValue": "copy",
+        "options": [
+          {
+            "value": "copy",
+            "label": "完成并复制到剪贴板"
+          },
+          {
+            "value": "save",
+            "label": "弹出保存文件对话框"
+          },
+          {
+            "value": "annotate",
+            "label": "打开标注工作台"
+          },
+          {
+            "value": "pin",
+            "label": "桌面置顶贴图"
+          },
+          {
+            "value": "ocr",
+            "label": "发送至 AI OCR 翻译"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.autoCopyOnSave",
+        "section": "extensions",
+        "title": "保存截图后同时复制",
+        "description": "保存截图文件后自动将图片复制到剪贴板",
+        "type": "boolean",
+        "defaultValue": false
+      },
+      {
+        "key": "screenshots.autoCopyOnCapture",
+        "section": "extensions",
+        "title": "确认选区后自动复制",
+        "description": "在标注工作台确认选区后自动复制到剪贴板",
+        "type": "boolean",
+        "defaultValue": false
+      },
+      {
+        "key": "screenshots.showNotification",
+        "section": "extensions",
+        "title": "显示桌面完成提示",
+        "description": "复制或保存截图完成后在桌面显示气泡提示",
+        "type": "boolean",
+        "defaultValue": true
+      },
+      {
+        "key": "screenshots.defaultColor",
+        "section": "extensions",
+        "title": "默认标注颜色",
+        "description": "画笔、图形、箭头、文本与标数字的默认颜色",
+        "type": "color",
+        "defaultValue": "#ef4444"
+      },
+      {
+        "key": "screenshots.defaultStrokeWidth",
+        "section": "extensions",
+        "title": "默认标注线条粗细",
+        "description": "默认画笔、图形边框与标号尺寸基准",
+        "type": "select",
+        "defaultValue": "3",
+        "options": [
+          {
+            "value": "2",
+            "label": "细 (2px)"
+          },
+          {
+            "value": "3",
+            "label": "标准 (3px)"
+          },
+          {
+            "value": "4",
+            "label": "中粗 (4px)"
+          },
+          {
+            "value": "7",
+            "label": "粗 (7px)"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.maskOpacity",
+        "section": "extensions",
+        "title": "全屏蒙版背景暗度 (%)",
+        "description": "截图与录屏框选时的全屏蒙版暗化透明度",
+        "type": "number",
+        "defaultValue": 40,
+        "min": 15,
+        "max": 70,
+        "step": 1
+      },
+      {
+        "key": "screenshots.blurStrength",
+        "section": "extensions",
+        "title": "默认模糊强度 (px)",
+        "description": "截图与录屏隐私模糊区域的默认模糊半径",
+        "type": "number",
+        "defaultValue": 14,
+        "min": 6,
+        "max": 32,
+        "step": 1
+      },
+      {
+        "key": "screenshots.mosaicBlockSize",
+        "section": "extensions",
+        "title": "默认马赛克块大小 (px)",
+        "description": "截图与录屏马赛克遮挡的默认像素块大小",
+        "type": "number",
+        "defaultValue": 14,
+        "min": 6,
+        "max": 32,
+        "step": 1
+      },
+      {
+        "key": "screenshots.coverColor",
+        "section": "extensions",
+        "title": "默认遮挡块颜色",
+        "description": "纯色隐私遮挡区域的默认填充颜色",
+        "type": "color",
+        "defaultValue": "#0f172a"
+      },
+      {
+        "key": "screenshots.resolution",
+        "section": "extensions",
+        "title": "默认整屏录屏清晰度",
+        "description": "整屏录屏时的默认输出分辨率（区域录屏自动与选区尺寸一致）",
+        "type": "select",
+        "defaultValue": "source",
+        "options": [
+          {
+            "value": "source",
+            "label": "原画 (原始像素)"
+          },
+          {
+            "value": "1440p",
+            "label": "2K (2560×1440)"
+          },
+          {
+            "value": "1080p",
+            "label": "1080p (1920×1080)"
+          },
+          {
+            "value": "720p",
+            "label": "720p (1280×720)"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.fps",
+        "section": "extensions",
+        "title": "默认录屏帧率 (FPS)",
+        "description": "录屏时的默认每秒采样帧数",
+        "type": "select",
+        "defaultValue": "24",
+        "options": [
+          {
+            "value": "10",
+            "label": "10 fps (超省体积)"
+          },
+          {
+            "value": "15",
+            "label": "15 fps (省流)"
+          },
+          {
+            "value": "24",
+            "label": "24 fps (推荐)"
+          },
+          {
+            "value": "30",
+            "label": "30 fps (高帧率)"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.bitrateMode",
+        "section": "extensions",
+        "title": "默认录屏画质码率",
+        "description": "录屏 MJPEG 帧编码画质档位",
+        "type": "select",
+        "defaultValue": "high",
+        "options": [
+          {
+            "value": "standard",
+            "label": "标准 (2.5 Mbps)"
+          },
+          {
+            "value": "high",
+            "label": "高清 (5.0 Mbps)"
+          },
+          {
+            "value": "ultra",
+            "label": "超清 (10.0 Mbps)"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.recordingSaveDirectory",
+        "section": "extensions",
+        "title": "默认录屏输出目录",
+        "description": "留空则在录屏结束时弹窗选择保存位置，取消则放弃保存",
+        "type": "directory",
+        "defaultValue": "",
+        "placeholder": "留空则在结束时选择保存位置"
+      },
+      {
+        "key": "screenshots.showRecordingBorder",
+        "section": "extensions",
+        "title": "显示桌面录制框与实时遮挡预览",
+        "description": "录屏时在选定区域边缘显示录制状态标记与实时遮挡预览",
+        "type": "boolean",
+        "defaultValue": true
+      },
+      {
+        "key": "screenshots.scrollIntervalMs",
+        "section": "extensions",
+        "title": "滚动截图自动连拍间隔",
+        "description": "工作台手动滚动连拍模式下的截图时间间隔",
+        "type": "select",
+        "defaultValue": "1800",
+        "options": [
+          {
+            "value": "1200",
+            "label": "每 1.2 秒"
+          },
+          {
+            "value": "1800",
+            "label": "每 1.8 秒"
+          },
+          {
+            "value": "2500",
+            "label": "每 2.5 秒"
+          },
+          {
+            "value": "3500",
+            "label": "每 3.5 秒"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.scrollMaxOverlap",
+        "section": "extensions",
+        "title": "滚动拼接最大重叠搜索比例",
+        "description": "长图垂直拼接时的最大重叠区域搜索比例",
+        "type": "select",
+        "defaultValue": "0.72",
+        "options": [
+          {
+            "value": "0.55",
+            "label": "55% (快速滚动)"
+          },
+          {
+            "value": "0.72",
+            "label": "72% (标准推荐)"
+          },
+          {
+            "value": "0.85",
+            "label": "85% (精细缓慢滚动)"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.ocrTargetLang",
+        "section": "extensions",
+        "title": "默认 AI OCR 翻译目标语言",
+        "description": "对截图进行 AI OCR 翻译时的默认目标语言",
+        "type": "select",
+        "defaultValue": "简体中文",
+        "options": [
+          {
+            "value": "简体中文",
+            "label": "简体中文"
+          },
+          {
+            "value": "English",
+            "label": "English"
+          },
+          {
+            "value": "日本語",
+            "label": "日本語"
+          },
+          {
+            "value": "한국어",
+            "label": "한국어"
+          },
+          {
+            "value": "Français",
+            "label": "Français"
+          },
+          {
+            "value": "Deutsch",
+            "label": "Deutsch"
+          }
+        ]
+      },
+      {
+        "key": "screenshots.ocrCustomPrompt",
+        "section": "extensions",
+        "title": "默认 OCR 附加翻译提示词",
+        "description": "AI OCR 翻译时自动附加的额外翻译要求",
+        "type": "string",
+        "defaultValue": "",
+        "placeholder": "例如：保留专业术语与代码块原样"
+      },
+      {
+        "key": "screenshots.ocrAutoCopy",
+        "section": "extensions",
+        "title": "OCR 翻译完成后自动复制译文",
+        "description": "AI OCR 翻译结束后自动将译文复制到剪贴板",
+        "type": "boolean",
+        "defaultValue": false
+      },
+      {
+        "key": "screenshots.historyLimit",
+        "section": "extensions",
+        "title": "本地截图历史最大保留条数",
+        "description": "扩展本地数据库最多保留的历史截图数量",
+        "type": "select",
+        "defaultValue": "40",
+        "options": [
+          {
+            "value": "20",
+            "label": "20 条"
+          },
+          {
+            "value": "40",
+            "label": "40 条"
+          },
+          {
+            "value": "80",
+            "label": "80 条"
+          },
+          {
+            "value": "120",
+            "label": "120 条"
+          }
+        ]
+      }
     ]
   }
 }

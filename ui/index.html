@@ -556,10 +556,10 @@
         <button class="tab-btn" data-tab="record">录屏控制 & 遮挡</button>
         <button class="tab-btn" data-tab="ocr">AI OCR 翻译</button>
         <button class="tab-btn" data-tab="history">历史记录</button>
-        <button class="tab-btn" data-tab="settings">工具配置</button>
       </nav>
 
       <div class="top-actions">
+        <button class="btn" id="btnOpenExtSettings" title="在 obox 设置中配置截图工具">扩展设置</button>
         <button class="btn" id="btnOpenShortcuts" title="配置全局快捷键">快捷键</button>
         <button class="btn primary" id="btnQuickCapture">全屏蒙版截屏</button>
       </div>
@@ -951,213 +951,6 @@
         </div>
       </section>
 
-      <!-- ==================== TAB 6: COMPLETE SETTINGS ==================== -->
-      <section class="panel" id="panel-settings">
-        <div class="subbar">
-          <span style="font-weight:600;">截图与录屏完整配置</span>
-          <div style="margin-left:auto; display:flex; align-items:center; gap:6px;">
-            <button class="btn" id="btnSettingsOpenKb">全局快捷键设置</button>
-            <button class="btn" id="btnSettingsOpenAi">obox AI 设置</button>
-            <div class="divider-v"></div>
-            <button class="btn" id="btnResetConfig">恢复默认</button>
-            <button class="btn primary" id="btnSaveConfig">保存配置</button>
-          </div>
-        </div>
-        <div class="content-col">
-          <div class="settings-grid">
-            <!-- Card 1: Capture & Save -->
-            <div class="card">
-              <div style="font-weight:600; font-size:13px;">截图导出与保存</div>
-              <div class="field">
-                <label for="cfgImageFormat">默认截图格式</label>
-                <select id="cfgImageFormat">
-                  <option value="png">PNG (无损透明)</option>
-                  <option value="jpeg">JPEG (高压缩小体积)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cfgJpegQuality">JPEG 压缩质量 (<span class="mono" id="cfgJpegQualityVal">92</span>%)</label>
-                <div class="range-row">
-                  <input type="range" id="cfgJpegQuality" min="50" max="100" value="92" />
-                </div>
-              </div>
-              <div class="field">
-                <label for="cfgFileNamePrefix">截图文件名前缀</label>
-                <input type="text" id="cfgFileNamePrefix" value="screenshot" placeholder="screenshot" />
-              </div>
-              <div class="field">
-                <label for="cfgSaveDir">默认截图保存目录 (留空则每次弹窗选择)</label>
-                <div class="dir-row">
-                  <input type="text" id="cfgSaveDir" placeholder="未指定（保存时弹出文件框）" />
-                  <button class="btn" id="btnPickSaveDir">选择</button>
-                  <button class="btn" id="btnClearSaveDir">清空</button>
-                </div>
-              </div>
-              <div class="field">
-                <label for="cfgDefaultAction">蒙版按 Enter / 双击时的默认动作</label>
-                <select id="cfgDefaultAction">
-                  <option value="copy">完成并复制到剪贴板</option>
-                  <option value="save">弹出保存文件对话框</option>
-                  <option value="annotate">打开标注工作台</option>
-                  <option value="pin">桌面置顶贴图</option>
-                  <option value="ocr">发送至 AI OCR 翻译</option>
-                </select>
-              </div>
-              <label class="toggle-row">
-                <span>保存截图文件后同时复制到剪贴板</span>
-                <input type="checkbox" id="cfgAutoCopyOnSave" />
-              </label>
-              <label class="toggle-row">
-                <span>工作台确认选区后自动复制到剪贴板</span>
-                <input type="checkbox" id="cfgAutoCopy" />
-              </label>
-              <label class="toggle-row">
-                <span>复制/保存完成后显示桌面气泡提示</span>
-                <input type="checkbox" id="cfgShowNotification" checked />
-              </label>
-            </div>
-
-            <!-- Card 2: Overlay & Annotation Defaults -->
-            <div class="card">
-              <div style="font-weight:600; font-size:13px;">全屏蒙版与默认标注样式</div>
-              <div class="field">
-                <label for="cfgDefaultColor">默认标注画笔 / 图形 / 标数字颜色</label>
-                <div style="display:flex; align-items:center; gap:8px;">
-                  <input type="color" id="cfgDefaultColor" value="#ef4444" style="width:36px; height:28px; padding:1px; cursor:pointer;" />
-                  <span class="mono" id="cfgDefaultColorText" style="font-size:12px; color:var(--wb-text-secondary);">#ef4444</span>
-                </div>
-              </div>
-              <div class="field">
-                <label for="cfgDefaultStroke">默认标注线条粗细 / 标号大小</label>
-                <select id="cfgDefaultStroke">
-                  <option value="2">细 (2px)</option>
-                  <option value="3" selected>标准 (3px)</option>
-                  <option value="4">中粗 (4px)</option>
-                  <option value="7">粗 (7px)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cfgMaskOpacity">全屏选区蒙版背景暗度 (<span class="mono" id="cfgMaskOpacityVal">40</span>%)</label>
-                <div class="range-row">
-                  <input type="range" id="cfgMaskOpacity" min="15" max="70" value="40" />
-                </div>
-              </div>
-              <div class="field">
-                <label for="cfgBlurStrength">默认模糊强度 (<span class="mono" id="cfgBlurStrengthVal">14</span> px)</label>
-                <div class="range-row">
-                  <input type="range" id="cfgBlurStrength" min="6" max="32" value="14" />
-                </div>
-              </div>
-              <div class="field">
-                <label for="cfgMosaicSize">默认马赛克块大小 (<span class="mono" id="cfgMosaicSizeVal">14</span> px)</label>
-                <div class="range-row">
-                  <input type="range" id="cfgMosaicSize" min="6" max="32" value="14" />
-                </div>
-              </div>
-              <div class="field">
-                <label for="cfgCoverColor">默认纯色遮挡块颜色</label>
-                <div style="display:flex; align-items:center; gap:8px;">
-                  <input type="color" id="cfgCoverColor" value="#0f172a" style="width:36px; height:28px; padding:1px; cursor:pointer;" />
-                  <span class="mono" id="cfgCoverColorText" style="font-size:12px; color:var(--wb-text-secondary);">#0f172a</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- Card 3: Screen Recording Settings -->
-            <div class="card">
-              <div style="font-weight:600; font-size:13px;">录屏与隐私遮挡配置</div>
-              <div class="field">
-                <label for="cfgResolution">默认录屏清晰度</label>
-                <select id="cfgResolution">
-                  <option value="720p">720p (1280×720)</option>
-                  <option value="1080p" selected>1080p (1920×1080)</option>
-                  <option value="1440p">2K (2560×1440)</option>
-                  <option value="source">原画 (原始像素)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cfgFps">默认录屏帧率 (FPS)</label>
-                <select id="cfgFps">
-                  <option value="10">10 fps (超省体积)</option>
-                  <option value="15">15 fps (省流)</option>
-                  <option value="24" selected>24 fps (推荐)</option>
-                  <option value="30">30 fps (高帧率)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cfgBitrate">默认录屏画质码率</label>
-                <select id="cfgBitrate">
-                  <option value="standard">标准 (2.5 Mbps)</option>
-                  <option value="high" selected>高清 (5.0 Mbps)</option>
-                  <option value="ultra">超清 (10.0 Mbps)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cfgRecSaveDir">默认录屏输出目录 (留空则录屏结束时选择保存位置，取消则放弃保存)</label>
-                <div class="dir-row">
-                  <input type="text" id="cfgRecSaveDir" placeholder="留空则在结束时选择（使用 / 分隔符）" />
-                  <button class="btn" id="btnPickRecDir">选择</button>
-                  <button class="btn" id="btnClearRecDir">清空</button>
-                </div>
-              </div>
-              <label class="toggle-row">
-                <span>录屏时在桌面显示虚线录制框与实时遮挡预览</span>
-                <input type="checkbox" id="cfgShowRecBorder" checked />
-              </label>
-            </div>
-
-            <!-- Card 4: Scroll Capture, AI OCR & History -->
-            <div class="card">
-              <div style="font-weight:600; font-size:13px;">滚动长截图 · AI OCR · 历史记录</div>
-              <div class="field">
-                <label for="cfgScrollInterval">滚动截图自动连拍间隔</label>
-                <select id="cfgScrollInterval">
-                  <option value="1200">每 1.2 秒</option>
-                  <option value="1800" selected>每 1.8 秒</option>
-                  <option value="2500">每 2.5 秒</option>
-                  <option value="3500">每 3.5 秒</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cfgScrollOverlap">滚动拼接最大重叠搜索比例</label>
-                <select id="cfgScrollOverlap">
-                  <option value="0.55">55% (快速滚动)</option>
-                  <option value="0.72" selected>72% (标准推荐)</option>
-                  <option value="0.85">85% (精细缓慢滚动)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cfgOcrLang">默认 AI OCR 翻译目标语言</label>
-                <select id="cfgOcrLang">
-                  <option value="简体中文">简体中文</option>
-                  <option value="English">English</option>
-                  <option value="日本語">日本語</option>
-                  <option value="한국어">한국어</option>
-                  <option value="Français">Français</option>
-                  <option value="Deutsch">Deutsch</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cfgOcrPrompt">默认 OCR 附加翻译提示词</label>
-                <input type="text" id="cfgOcrPrompt" placeholder="例如：保留专业术语与代码块原样" />
-              </div>
-              <label class="toggle-row">
-                <span>AI OCR 翻译完成后自动复制译文到剪贴板</span>
-                <input type="checkbox" id="cfgOcrAutoCopy" />
-              </label>
-              <div class="field">
-                <label for="cfgHistoryLimit">本地截图历史最大保留条数</label>
-                <select id="cfgHistoryLimit">
-                  <option value="20">20 条</option>
-                  <option value="40" selected>40 条</option>
-                  <option value="80">80 条</option>
-                  <option value="120">120 条</option>
-                </select>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
     </main>
   </div>
 
@@ -1313,8 +1106,6 @@
         refreshAiConfig();
       } else if (tab === 'history') {
         loadHistory();
-      } else if (tab === 'settings') {
-        loadConfig();
       } else if (tab === 'record') {
         refreshRecordingMasksAndStatus();
       }
@@ -1324,14 +1115,11 @@
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
 
+    $('btnOpenExtSettings').addEventListener('click', () => {
+      execCmd('obox.openSettings', 'ext:screenshots.chenzhi').catch(() => showToast('请在 obox 设置 → 扩展 → 截图工具 中配置'));
+    });
     $('btnOpenShortcuts').addEventListener('click', () => {
       execCmd('obox.openSettings', 'keybindings').catch(() => showToast('请在 obox 设置 → 快捷键中配置'));
-    });
-    $('btnSettingsOpenKb').addEventListener('click', () => {
-      execCmd('obox.openSettings', 'keybindings').catch(() => {});
-    });
-    $('btnSettingsOpenAi').addEventListener('click', () => {
-      execCmd('obox.openSettings', 'ai').catch(() => {});
     });
     $('btnOpenAiSettings').addEventListener('click', () => {
       execCmd('obox.openSettings', 'ai').catch(() => {});
@@ -3312,59 +3100,22 @@
     function applyConfigToUi(cfg) {
       state.config = { ...state.config, ...cfg };
       const c = state.config;
-      const jpegQ = c.jpegQuality > 1 ? Math.round(c.jpegQuality) : Math.round((c.jpegQuality || 0.92) * 100);
-      const maskOpPct = Math.round(((c.maskOpacity != null ? c.maskOpacity : 0.4) * 100));
 
-      $('cfgImageFormat').value = c.imageFormat || 'png';
-      $('cfgJpegQuality').value = String(Math.min(100, Math.max(50, jpegQ)));
-      $('cfgJpegQualityVal').textContent = $('cfgJpegQuality').value;
-      $('cfgFileNamePrefix').value = c.fileNamePrefix || 'screenshot';
-      $('cfgSaveDir').value = normalizePosixPath(c.saveDirectory || '');
-      $('cfgDefaultAction').value = c.defaultCaptureAction || 'copy';
-      $('cfgAutoCopyOnSave').checked = Boolean(c.autoCopyOnSave);
-      $('cfgAutoCopy').checked = Boolean(c.autoCopyOnCapture);
-      $('cfgShowNotification').checked = c.showNotification !== false;
-
-      $('cfgDefaultColor').value = c.defaultColor || '#ef4444';
-      $('cfgDefaultColorText').textContent = $('cfgDefaultColor').value;
-      $('cfgDefaultStroke').value = String(c.defaultStrokeWidth || 3);
-      $('cfgMaskOpacity').value = String(Math.min(70, Math.max(15, maskOpPct)));
-      $('cfgMaskOpacityVal').textContent = $('cfgMaskOpacity').value;
-      $('cfgBlurStrength').value = String(c.blurStrength || 14);
-      $('cfgBlurStrengthVal').textContent = $('cfgBlurStrength').value;
-      $('cfgMosaicSize').value = String(c.mosaicBlockSize || 14);
-      $('cfgMosaicSizeVal').textContent = $('cfgMosaicSize').value;
-      $('cfgCoverColor').value = c.coverColor || '#0f172a';
-      $('cfgCoverColorText').textContent = $('cfgCoverColor').value;
-
-      $('cfgResolution').value = c.resolution || '1080p';
-      $('cfgFps').value = String(c.fps || 24);
-      $('cfgBitrate').value = c.bitrateMode || 'high';
-      $('cfgRecSaveDir').value = normalizePosixPath(c.recordingSaveDirectory || '');
-      $('cfgShowRecBorder').checked = c.showRecordingBorder !== false;
-
-      $('cfgScrollInterval').value = String(c.scrollIntervalMs || 1800);
-      $('cfgScrollOverlap').value = String(c.scrollMaxOverlap || 0.72);
-      $('cfgOcrLang').value = c.ocrTargetLang || '简体中文';
-      $('cfgOcrPrompt').value = c.ocrCustomPrompt || '';
-      $('cfgOcrAutoCopy').checked = Boolean(c.ocrAutoCopy);
-      $('cfgHistoryLimit').value = String(c.historyLimit || 40);
-
-      // Sync live workspace controls immediately
-      $('recResolution').value = c.resolution || '1080p';
-      $('recFps').value = String(c.fps || 24);
-      $('recBitrate').value = c.bitrateMode || 'high';
-      $('recMaskStrength').value = String(c.blurStrength || 14);
-      $('recMaskStrengthVal').textContent = String(c.blurStrength || 14);
-      $('recMaskColor').value = c.coverColor || '#0f172a';
-      $('ocrTargetLang').value = c.ocrTargetLang || '简体中文';
-      if (c.ocrCustomPrompt && !$('ocrExtraHint').value) {
+      // Sync live workspace controls with settings from obox Settings -> Extensions -> 截图工具
+      if ($('recResolution')) $('recResolution').value = c.resolution || 'source';
+      if ($('recFps')) $('recFps').value = String(c.fps || 24);
+      if ($('recBitrate')) $('recBitrate').value = c.bitrateMode || 'high';
+      if ($('recMaskStrength')) $('recMaskStrength').value = String(c.blurStrength || 14);
+      if ($('recMaskStrengthVal')) $('recMaskStrengthVal').textContent = String(c.blurStrength || 14);
+      if ($('recMaskColor')) $('recMaskColor').value = c.coverColor || '#0f172a';
+      if ($('ocrTargetLang')) $('ocrTargetLang').value = c.ocrTargetLang || '简体中文';
+      if (c.ocrCustomPrompt && $('ocrExtraHint') && !$('ocrExtraHint').value) {
         $('ocrExtraHint').value = c.ocrCustomPrompt;
       }
-      $('scrollIntervalSelect').value = String(c.scrollIntervalMs || 1800);
+      if ($('scrollIntervalSelect')) $('scrollIntervalSelect').value = String(c.scrollIntervalMs || 1800);
       if (c.defaultColor) state.color = c.defaultColor;
       if (c.defaultStrokeWidth) {
-        state.strokeWidth = Number(c.defaultStrokeWidth) || 4;
+        state.strokeWidth = Number(c.defaultStrokeWidth) || 3;
         if ($('strokeWidthSelect')) $('strokeWidthSelect').value = String(state.strokeWidth);
       }
     }
@@ -3377,85 +3128,6 @@
         }
       } catch {}
     }
-
-    function bindRangeLabel(rangeId, labelId) {
-      $(rangeId).addEventListener('input', (e) => {
-        $(labelId).textContent = e.target.value;
-      });
-    }
-    bindRangeLabel('cfgJpegQuality', 'cfgJpegQualityVal');
-    bindRangeLabel('cfgMaskOpacity', 'cfgMaskOpacityVal');
-    bindRangeLabel('cfgBlurStrength', 'cfgBlurStrengthVal');
-    bindRangeLabel('cfgMosaicSize', 'cfgMosaicSizeVal');
-    $('cfgDefaultColor').addEventListener('input', (e) => { $('cfgDefaultColorText').textContent = e.target.value; });
-    $('cfgCoverColor').addEventListener('input', (e) => { $('cfgCoverColorText').textContent = e.target.value; });
-
-    $('btnPickSaveDir').addEventListener('click', async () => {
-      const res = await execCmd('screenshots.pickDirectory', {
-        title: '选择默认截图保存目录',
-        defaultPath: normalizePosixPath($('cfgSaveDir').value),
-      }).catch(() => null);
-      if (res && res.ok && res.path) $('cfgSaveDir').value = normalizePosixPath(res.path);
-    });
-    $('btnClearSaveDir').addEventListener('click', () => { $('cfgSaveDir').value = ''; });
-
-    $('btnPickRecDir').addEventListener('click', async () => {
-      const res = await execCmd('screenshots.pickDirectory', {
-        title: '选择默认录屏输出目录',
-        defaultPath: normalizePosixPath($('cfgRecSaveDir').value),
-      }).catch(() => null);
-      if (res && res.ok && res.path) $('cfgRecSaveDir').value = normalizePosixPath(res.path);
-    });
-    $('btnClearRecDir').addEventListener('click', () => { $('cfgRecSaveDir').value = ''; });
-
-    $('btnSaveConfig').addEventListener('click', async () => {
-      const patch = {
-        imageFormat: $('cfgImageFormat').value,
-        jpegQuality: Number($('cfgJpegQuality').value) || 92,
-        fileNamePrefix: $('cfgFileNamePrefix').value.trim() || 'screenshot',
-        saveDirectory: normalizePosixPath($('cfgSaveDir').value),
-        defaultCaptureAction: $('cfgDefaultAction').value || 'copy',
-        autoCopyOnSave: $('cfgAutoCopyOnSave').checked,
-        autoCopyOnCapture: $('cfgAutoCopy').checked,
-        showNotification: $('cfgShowNotification').checked,
-        defaultColor: $('cfgDefaultColor').value || '#ef4444',
-        defaultStrokeWidth: Number($('cfgDefaultStroke').value) || 3,
-        maskOpacity: Math.max(0.15, Math.min(0.7, (Number($('cfgMaskOpacity').value) || 40) / 100)),
-        blurStrength: Number($('cfgBlurStrength').value) || 14,
-        mosaicBlockSize: Number($('cfgMosaicSize').value) || 14,
-        coverColor: $('cfgCoverColor').value || '#0f172a',
-        resolution: $('cfgResolution').value,
-        fps: Number($('cfgFps').value) || 24,
-        bitrateMode: $('cfgBitrate').value,
-        recordingSaveDirectory: normalizePosixPath($('cfgRecSaveDir').value),
-        showRecordingBorder: $('cfgShowRecBorder').checked,
-        scrollIntervalMs: Number($('cfgScrollInterval').value) || 1800,
-        scrollMaxOverlap: Number($('cfgScrollOverlap').value) || 0.72,
-        ocrTargetLang: $('cfgOcrLang').value,
-        ocrCustomPrompt: $('cfgOcrPrompt').value.trim(),
-        ocrAutoCopy: $('cfgOcrAutoCopy').checked,
-        historyLimit: Number($('cfgHistoryLimit').value) || 40,
-      };
-      applyConfigToUi(patch);
-      try {
-        await execCmd('screenshots.saveConfig', patch);
-        showToast('配置已保存并立即生效');
-      } catch {
-        showToast('配置已更新');
-      }
-    });
-
-    $('btnResetConfig').addEventListener('click', async () => {
-      try {
-        const res = await execCmd('screenshots.resetConfig');
-        if (res && res.ok && res.config) {
-          applyConfigToUi(res.config);
-          showToast('已恢复全部默认配置');
-        }
-      } catch {
-        showToast('恢复默认配置失败');
-      }
-    });
 
     async function loadHistory() {
       const grid = $('historyGrid');
@@ -3571,6 +3243,7 @@
     }
 
     window.addEventListener('focus', () => {
+      loadConfig();
       checkPendingAction();
     });
 

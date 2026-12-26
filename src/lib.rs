@@ -72,17 +72,56 @@ fn take_pending_action() -> Option<Value> {
         .and_then(|mut guard| guard.take())
 }
 
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|h| !h.is_empty())
+        {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|h| !h.is_empty())
+        {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn ensure_writable_dir(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".obox-write-probe-{}", now_ms()));
+    match File::create(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn get_recordings_dir() -> PathBuf {
-    let base = storage_dir_slot()
+    let stored = storage_dir_slot()
         .lock()
         .ok()
         .map(|s| s.clone())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("obox-screenshots"));
-    let dir = base.join("recordings");
-    let _ = fs::create_dir_all(&dir);
-    dir
+        .filter(|s| !s.is_empty());
+    if let Some(raw) = stored {
+        let candidate = expand_tilde_path(&raw).join("recordings");
+        if ensure_writable_dir(&candidate) {
+            return candidate;
+        }
+    }
+    let fallback = std::env::temp_dir().join("obox-screenshots").join("recordings");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
 }
 
 fn now_ms() -> i64 {
@@ -146,26 +185,114 @@ fn init_database(obox: &OboxApi, ext_id: &str) {
     );
 }
 
+fn parse_json_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().filter(|n| *n >= 0).map(|n| n as u64))
+        .or_else(|| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.round() as u64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.round() as u64))
+}
+
+fn parse_json_f64(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .filter(|n| n.is_finite())
+        .or_else(|| v.as_i64().map(|n| n as f64))
+        .or_else(|| v.as_u64().map(|n| n as f64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|n| n.is_finite()))
+}
+
 fn load_config(obox: &OboxApi, ext_id: &str) -> Value {
     let mut cfg = default_config();
-    let Ok(handle) = obox.db.open(ext_id, Some(DB_NAME)) else {
-        return cfg;
-    };
-    if let Ok(Some(row)) = handle.get(
-        "SELECT value FROM config WHERE key = ?1",
-        &[Value::String("settings".to_string())],
-    ) {
-        if let Some(raw) = row.get("value").and_then(Value::as_str) {
-            if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(raw) {
-                if let Some(base) = cfg.as_object_mut() {
-                    for (k, v) in saved {
-                        base.insert(k, v);
+    if let Ok(handle) = obox.db.open(ext_id, Some(DB_NAME)) {
+        if let Ok(Some(row)) = handle.get(
+            "SELECT value FROM config WHERE key = ?1",
+            &[Value::String("settings".to_string())],
+        ) {
+            if let Some(raw) = row.get("value").and_then(Value::as_str) {
+                if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(raw) {
+                    if let Some(base) = cfg.as_object_mut() {
+                        for (k, v) in saved {
+                            base.insert(k, v);
+                        }
                     }
                 }
             }
         }
     }
+
+    // Overlay live settings configured under obox Settings -> Extensions -> 截图工具
     if let Some(obj) = cfg.as_object_mut() {
+        let string_keys = [
+            "imageFormat",
+            "fileNamePrefix",
+            "saveDirectory",
+            "defaultCaptureAction",
+            "defaultColor",
+            "coverColor",
+            "resolution",
+            "bitrateMode",
+            "recordingSaveDirectory",
+            "ocrTargetLang",
+            "ocrCustomPrompt",
+        ];
+        for key in string_keys {
+            if let Some(val) = obox.workspace.get_configuration(&format!("screenshots.{key}")) {
+                if let Some(s) = val.as_str() {
+                    obj.insert(key.to_string(), Value::String(s.to_string()));
+                }
+            }
+        }
+
+        let bool_keys = [
+            "autoCopyOnSave",
+            "autoCopyOnCapture",
+            "showNotification",
+            "showRecordingBorder",
+            "ocrAutoCopy",
+        ];
+        for key in bool_keys {
+            if let Some(val) = obox.workspace.get_configuration(&format!("screenshots.{key}")) {
+                if let Some(b) = val.as_bool() {
+                    obj.insert(key.to_string(), Value::Bool(b));
+                }
+            }
+        }
+
+        let u64_keys = [
+            "jpegQuality",
+            "defaultStrokeWidth",
+            "blurStrength",
+            "mosaicBlockSize",
+            "fps",
+            "scrollIntervalMs",
+            "historyLimit",
+        ];
+        for key in u64_keys {
+            if let Some(val) = obox.workspace.get_configuration(&format!("screenshots.{key}")) {
+                if let Some(n) = parse_json_u64(&val) {
+                    obj.insert(key.to_string(), Value::from(n));
+                }
+            }
+        }
+
+        if let Some(val) = obox.workspace.get_configuration("screenshots.maskOpacity") {
+            if let Some(raw) = parse_json_f64(&val) {
+                let normalized = if raw > 1.0 { raw / 100.0 } else { raw };
+                obj.insert(
+                    "maskOpacity".to_string(),
+                    Value::from(normalized.clamp(0.15, 0.70)),
+                );
+            }
+        }
+
+        if let Some(val) = obox.workspace.get_configuration("screenshots.scrollMaxOverlap") {
+            if let Some(raw) = parse_json_f64(&val) {
+                obj.insert(
+                    "scrollMaxOverlap".to_string(),
+                    Value::from(raw.clamp(0.35, 0.90)),
+                );
+            }
+        }
+
         for key in ["saveDirectory", "recordingSaveDirectory"] {
             if let Some(s) = obj.get(key).and_then(Value::as_str).map(normalize_posix_path) {
                 obj.insert(key.to_string(), Value::String(s));
@@ -179,12 +306,32 @@ fn save_config(obox: &OboxApi, ext_id: &str, patch: &Value) -> Result<Value, Str
     let mut merged = load_config(obox, ext_id);
     if let (Some(base), Some(updates)) = (merged.as_object_mut(), patch.as_object()) {
         for (k, v) in updates {
-            if (k == "saveDirectory" || k == "recordingSaveDirectory") && v.is_string() {
-                let norm = normalize_posix_path(v.as_str().unwrap_or(""));
-                base.insert(k.clone(), Value::String(norm));
+            let stored_val = if (k == "saveDirectory" || k == "recordingSaveDirectory") && v.is_string() {
+                Value::String(normalize_posix_path(v.as_str().unwrap_or("")))
             } else {
-                base.insert(k.clone(), v.clone());
-            }
+                v.clone()
+            };
+            base.insert(k.clone(), stored_val.clone());
+
+            // Mirror updates into obox Settings -> Extensions -> 截图工具
+            let host_val = if k == "maskOpacity" {
+                let raw = parse_json_f64(&stored_val).unwrap_or(0.40);
+                let pct = if raw <= 1.0 { (raw * 100.0).round() as i64 } else { raw.round() as i64 };
+                Value::from(pct.clamp(15, 70))
+            } else if matches!(
+                k.as_str(),
+                "defaultStrokeWidth" | "fps" | "scrollIntervalMs" | "scrollMaxOverlap" | "historyLimit"
+            ) {
+                match &stored_val {
+                    Value::String(_) => stored_val.clone(),
+                    other => Value::String(other.to_string()),
+                }
+            } else {
+                stored_val
+            };
+            let _ = obox
+                .workspace
+                .update_configuration(&format!("screenshots.{k}"), host_val);
         }
     }
     let handle = obox.db.open(ext_id, Some(DB_NAME))?;
@@ -1677,8 +1824,8 @@ fn resolve_recording_dir(rec_dir: Option<&str>, fallback_save_dir: Option<&str>)
     for cand in [rec_dir, fallback_save_dir].into_iter().flatten() {
         let normalized = normalize_posix_path(cand);
         if !normalized.is_empty() {
-            let p = PathBuf::from(&normalized);
-            if fs::create_dir_all(&p).is_ok() {
+            let p = expand_tilde_path(&normalized);
+            if ensure_writable_dir(&p) {
                 return (p, true);
             }
         }
@@ -1856,9 +2003,9 @@ fn start_native_recording(
         let mut rgb_buf = rgb_scratch;
         let mut jpg_buf = jpeg_scratch;
 
-        // Wait 3.0s for the cinema film-leader countdown before capturing frame 0
+        // Wait 3.45s so the cinema film-leader countdown ("3 -> 2 -> 1") completely disappears before Frame 0
         let countdown_start = Instant::now();
-        while countdown_start.elapsed() < Duration::from_millis(3000) {
+        while countdown_start.elapsed() < Duration::from_millis(3450) {
             if worker_shared.stop_flag.load(Ordering::Relaxed) {
                 drop(avi);
                 return Ok((0, 0, 0));
@@ -2625,9 +2772,9 @@ fn start_auto_scroll_session(
 
     let worker_shared = Arc::clone(&shared);
     let handle = thread::spawn(move || {
-        // 1. Wait 3.0s for the cinema countdown while monitoring Esc & stop_flag
+        // 1. Wait 3.45s so the cinema countdown ("3 -> 2 -> 1") completely disappears from screen before Frame 0
         let countdown_start = Instant::now();
-        while countdown_start.elapsed() < Duration::from_millis(3000) {
+        while countdown_start.elapsed() < Duration::from_millis(3450) {
             if worker_shared.stop_flag.load(Ordering::Relaxed) || is_escape_pressed() {
                 worker_shared.stop_flag.store(true, Ordering::SeqCst);
                 if let Ok(mut g) = worker_shared.stopped_reason.lock() {
@@ -5813,7 +5960,7 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
         } else {
             spec.global_bounds
         };
-        let started = start_native_recording(
+        let started = match start_native_recording(
             obox,
             spec,
             resolution,
@@ -5823,7 +5970,20 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             save_dir,
             fallback_save_dir,
             show_border,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = obox.window.show_notification(&ShowNotificationOptions {
+                    title: Some("区域录屏启动失败".to_string()),
+                    body: Some(err.clone()),
+                    tone: Some("error".to_string()),
+                    icon: Some("Video".to_string()),
+                    duration_ms: Some(4500),
+                    ..Default::default()
+                });
+                return Err(err);
+            }
+        };
         set_pending_action(json!({
             "action": "recording-active",
             "selection": sel,
@@ -6115,7 +6275,8 @@ fn parse_ocr_translation_content(raw: &str) -> (String, String) {
 fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String> {
     let ext_id = ctx.extension_id.clone();
     if let Ok(mut guard) = storage_dir_slot().lock() {
-        *guard = ctx.global_storage_path.clone();
+        let resolved = expand_tilde_path(&ctx.global_storage_path);
+        *guard = resolved.to_string_lossy().to_string();
     }
     init_database(obox, &ext_id);
 
@@ -7124,16 +7285,8 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
             .commands
             .register_command("screenshots.resetConfig", move |_| {
                 let defaults = default_config();
-                let handle = obox_c.db.open(&eid, Some(DB_NAME))?;
-                handle.run(
-                    "INSERT INTO config (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    &[
-                        Value::String("settings".to_string()),
-                        Value::String(defaults.to_string()),
-                    ],
-                )?;
-                Ok(json!({ "ok": true, "config": defaults }))
+                let saved = save_config(&obox_c, &eid, &defaults)?;
+                Ok(json!({ "ok": true, "config": saved }))
             });
         ctx.subscriptions.push(d);
     }
