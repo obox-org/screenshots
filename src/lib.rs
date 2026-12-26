@@ -2424,7 +2424,7 @@ fn build_scroll_hud_html() -> String {
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 100%; height: 100%; overflow: hidden;
-    background: #12161f; color: #f1f5f9;
+    background: transparent; color: #f1f5f9;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     user-select: none;
   }
@@ -2468,6 +2468,9 @@ fn build_scroll_hud_html() -> String {
     var pollTimer = null;
 
     async function execCmd(cmd, arg) {
+      if (window.electronAPI && typeof window.electronAPI.executeHostCommand === 'function') {
+        return window.electronAPI.executeHostCommand(cmd, arg);
+      }
       if (window.obox && window.obox.commands && window.obox.commands.executeCommand) {
         return arg === undefined
           ? window.obox.commands.executeCommand(cmd)
@@ -2828,6 +2831,9 @@ fn build_interactive_image_window_html(
     }
 
     async function execCmd(cmd, arg) {
+      if (window.electronAPI && typeof window.electronAPI.executeHostCommand === 'function') {
+        return window.electronAPI.executeHostCommand(cmd, arg);
+      }
       if (window.obox && window.obox.commands && window.obox.commands.executeCommand) {
         return arg === undefined
           ? window.obox.commands.executeCommand(cmd)
@@ -3346,10 +3352,18 @@ fn build_interactive_image_window_html(
     document.getElementById('btnToggleToolbar').addEventListener('click', function() {
       toolbarWrap.classList.toggle('visible');
     });
-    document.getElementById('btnCloseWin').addEventListener('click', function() { window.close(); });
+    document.getElementById('btnCloseWin').addEventListener('click', function() {
+      if (window.electronAPI && window.electronAPI.close) window.electronAPI.close();
+      else window.close();
+    });
 
     document.getElementById('btnCopyOut').addEventListener('click', async function() {
       var png = flattenPng();
+      if (window.electronAPI && window.electronAPI.writeClipboardImage) {
+        await window.electronAPI.writeClipboardImage(png);
+        showToast('已复制到剪贴板');
+        return;
+      }
       if (window.obox && window.obox.env && window.obox.env.clipboard && window.obox.env.clipboard.writeImage) {
         await window.obox.env.clipboard.writeImage(png);
         showToast('已复制到剪贴板');
@@ -3357,6 +3371,19 @@ fn build_interactive_image_window_html(
     });
     document.getElementById('btnSaveOut').addEventListener('click', async function() {
       var png = flattenPng();
+      if (window.electronAPI && window.electronAPI.showSaveDialog && window.electronAPI.fsWriteBase64File) {
+        var dlg = await window.electronAPI.showSaveDialog({
+          title: '保存截图',
+          defaultPath: (IS_SCROLL_MASK ? 'scroll-' : 'pin-') + Date.now() + '.png',
+          filters: [{ name: 'PNG Image', extensions: ['png'] }]
+        });
+        if (dlg && !dlg.canceled && dlg.filePath) {
+          var b64 = png.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+          await window.electronAPI.fsWriteBase64File(dlg.filePath, b64);
+          showToast('已保存: ' + dlg.filePath);
+        }
+        return;
+      }
       var res = await execCmd('screenshots.saveDataUrl', {
         dataUrl: png,
         prefix: IS_SCROLL_MASK ? 'scroll' : 'pin'
@@ -3599,6 +3626,1518 @@ fn build_interactive_image_window_html(
         .replace("__IMG_H__", &height.to_string())
 }
 
+fn build_pin_window_html(
+    data_url: &str,
+    width: u32,
+    height: u32,
+    init_w: u32,
+    init_h: u32,
+) -> String {
+    let template = r##"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>贴图</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: transparent !important;
+    color: #f8fafc;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    user-select: none;
+  }
+  .stage {
+    position: fixed;
+    inset: 0;
+    background: transparent;
+    overflow: hidden;
+  }
+  .pin-box {
+    position: absolute;
+    left: 0;
+    top: 0;
+    background: transparent;
+    line-height: 0;
+    cursor: grab;
+  }
+  .pin-box.dragging { cursor: grabbing; }
+  .pin-box.annotating { cursor: crosshair; }
+  .pin-box.tool-select { cursor: default; }
+  .pin-box.tool-eraser { cursor: none; }
+  #mainCanvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+  }
+  /* Floating screenshot-style toolbar (identical aesthetic to fullscreen capture overlay) */
+  .float-toolbar {
+    position: fixed;
+    z-index: 40;
+    display: none;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    pointer-events: auto;
+  }
+  .float-toolbar.visible { display: flex; }
+  .tb-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 6px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: rgba(21, 25, 34, 0.96);
+    color: #f8fafc;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(12px);
+  }
+  .tb-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #e2e8f0;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+    padding: 0;
+    flex-shrink: 0;
+  }
+  .tb-btn:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
+  .tb-btn.active { background: #0ea5e9; color: #020617; }
+  .tb-btn:disabled { opacity: 0.35; pointer-events: none; }
+  .tb-btn.danger:hover { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
+  .tb-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .tb-step-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    border: 1.6px solid currentColor;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+  }
+  .tb-act {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s, color 0.12s;
+  }
+  .tb-act:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
+  .tb-act.primary {
+    background: #10b981;
+    color: #020617;
+    font-weight: 600;
+    padding: 0 10px;
+  }
+  .tb-act.primary:hover { background: #34d399; color: #020617; }
+  .tb-act svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .tb-sep {
+    width: 1px;
+    height: 16px;
+    background: rgba(255, 255, 255, 0.15);
+    margin: 0 3px;
+    flex-shrink: 0;
+  }
+  .style-bar {
+    display: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: rgba(21, 25, 34, 0.96);
+    color: #f8fafc;
+    font-size: 11px;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(12px);
+  }
+  .style-bar.visible { display: flex; }
+  .sz-group { display: inline-flex; align-items: center; gap: 3px; }
+  .sz-btn {
+    width: 24px; height: 24px; border: none; border-radius: 5px;
+    background: transparent; display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; transition: background 0.12s;
+  }
+  .sz-btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .sz-btn.active { background: rgba(14, 165, 233, 0.3); box-shadow: inset 0 0 0 1px #38bdf8; }
+  .sz-dot { display: block; border-radius: 999px; background: #ffffff; }
+  .ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: #cbd5e1;
+    white-space: nowrap;
+  }
+  .color-chip {
+    position: relative;
+    width: 20px; height: 20px;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    overflow: hidden;
+    display: inline-block;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .color-chip input[type="color"] {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    opacity: 0; cursor: pointer;
+  }
+  .ctl select, .ctl input[type="text"] {
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(0, 0, 0, 0.45);
+    color: #f8fafc;
+    font-size: 11px;
+    outline: none;
+  }
+  .ctl input[type="range"] { width: 68px; accent-color: #38bdf8; cursor: pointer; }
+  .mono-val { font-family: ui-monospace, Consolas, monospace; color: #7dd3fc; min-width: 28px; }
+  .mini-btn {
+    height: 22px; padding: 0 6px; border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.08);
+    color: #e2e8f0; font-size: 11px; cursor: pointer;
+  }
+  .mini-btn:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+  .inline-pop {
+    position: fixed;
+    z-index: 60;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 8px;
+    border: 1px solid rgba(56, 189, 248, 0.7);
+    background: rgba(15, 23, 42, 0.96);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.6);
+  }
+  .inline-pop.visible { display: flex; }
+  .inline-pop input {
+    min-width: 170px;
+    border: none; outline: none;
+    background: transparent; color: #f8fafc;
+    padding: 3px 6px; border-radius: 4px; font-weight: 600;
+  }
+  .modal-bg {
+    position: fixed; inset: 0; z-index: 80;
+    background: rgba(2, 6, 23, 0.55);
+    display: none; align-items: center; justify-content: center;
+  }
+  .modal-bg.visible { display: flex; }
+  .modal-card {
+    width: 290px;
+    padding: 16px;
+    border-radius: 10px;
+    background: #151922;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
+  }
+  .modal-title { font-size: 14px; font-weight: 600; color: #f8fafc; margin-bottom: 6px; }
+  .modal-desc { font-size: 12px; color: #94a3b8; line-height: 1.5; margin-bottom: 14px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .mbtn {
+    height: 28px; padding: 0 12px; border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.08);
+    color: #e2e8f0; font-size: 12px; cursor: pointer;
+  }
+  .mbtn:hover { background: rgba(255, 255, 255, 0.16); }
+  .mbtn.danger { background: #ef4444; border-color: #ef4444; color: #fff; font-weight: 600; }
+  .mbtn.danger:hover { background: #dc2626; }
+  .hud-pill {
+    position: fixed;
+    z-index: 70;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    color: #f8fafc;
+    font-size: 12px;
+    font-weight: 500;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.16s;
+    transform: translate(-50%, -50%);
+  }
+  .hud-pill.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <div class="pin-box" id="pinBox">
+      <canvas id="mainCanvas"></canvas>
+    </div>
+
+    <div class="float-toolbar" id="floatToolbar">
+      <div class="tb-row" id="mainRow">
+        <button class="tb-btn" data-tool="rect" title="矩形">
+          <svg viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10" rx="1"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="roundRect" title="圆弧矩形">
+          <svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="3.5"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="ellipse" title="圆形 / 椭圆">
+          <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="arrow" title="箭头">
+          <svg viewBox="0 0 16 16"><line x1="3.5" y1="12.5" x2="12.5" y2="3.5"/><polyline points="6.5 3.5 12.5 3.5 12.5 9.5"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="line" title="直线">
+          <svg viewBox="0 0 16 16"><line x1="3" y1="13" x2="13" y2="3"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="pen" title="画笔">
+          <svg viewBox="0 0 16 16"><path d="M11.5 2.5l2 2-7.5 7.5-3 .8.8-3 7.7-7.3z"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="highlighter" title="荧光笔">
+          <svg viewBox="0 0 16 16"><path d="M9.5 2.5l4 4-6.5 6.5-4.5.5.5-4.5 6.5-6.5z"/><line x1="2" y1="14" x2="14" y2="14"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="blur" title="模糊打码">
+          <svg viewBox="0 0 16 16"><path d="M8 2.2C8 2.2 3.5 7.2 3.5 10.2a4.5 4.5 0 0 0 9 0C12.5 7.2 8 2.2 8 2.2z"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="mosaic" title="马赛克">
+          <svg viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="4.5" height="4.5"/><rect x="9" y="2.5" width="4.5" height="4.5"/><rect x="2.5" y="9" width="4.5" height="4.5"/><rect x="9" y="9" width="4.5" height="4.5"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="cover" title="纯色遮挡">
+          <svg viewBox="0 0 16 16"><path d="M2 8s2.5-4 6-4 6 4 6 4-2.5 4-6 4-6-4-6-4z"/><line x1="2.5" y1="2.5" x2="13.5" y2="13.5"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="step" id="btnStepTool" title="标数字（自动累加，可手输文本）">
+          <span class="tb-step-ico" id="stepIconLbl">1</span>
+        </button>
+        <button class="tb-btn" data-tool="text" title="文本标注">
+          <svg viewBox="0 0 16 16"><polyline points="3 4.5 3 3 13 3 13 4.5"/><line x1="8" y1="3" x2="8" y2="13"/><line x1="5.5" y1="13" x2="10.5" y2="13"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="eraser" id="btnEraserTool" title="橡皮擦（支持局部擦除；双击清空所有标注）">
+          <svg viewBox="0 0 16 16"><path d="M9.5 3l4 4-6 6H4.2L2 10.8 9.5 3z"/><line x1="7" y1="13" x2="14" y2="13"/></svg>
+        </button>
+        <button class="tb-btn" data-tool="select" title="移动 / 选中标注">
+          <svg viewBox="0 0 16 16"><polyline points="8 2 8 14"/><polyline points="2 8 14 8"/><polyline points="6 4 8 2 10 4"/><polyline points="6 12 8 14 10 12"/><polyline points="4 6 2 8 4 10"/><polyline points="12 6 14 8 12 10"/></svg>
+        </button>
+
+        <span class="tb-sep"></span>
+
+        <button class="tb-btn" id="btnUndo" disabled title="撤销 (Ctrl+Z)">
+          <svg viewBox="0 0 16 16"><polyline points="5 4 2 7 5 10"/><path d="M2 7h7.5a3.5 3.5 0 1 1 0 7H8"/></svg>
+        </button>
+        <button class="tb-btn" id="btnRedo" disabled title="重做 (Ctrl+Y)">
+          <svg viewBox="0 0 16 16"><polyline points="11 4 14 7 11 10"/><path d="M14 7H6.5a3.5 3.5 0 1 0 0 7H8"/></svg>
+        </button>
+        <button class="tb-btn danger" id="btnClearAll" disabled title="清空标注">
+          <svg viewBox="0 0 16 16"><polyline points="3 4.5 13 4.5"/><path d="M5.5 4.5V3h5v1.5"/><path d="M4.2 4.5l.7 8.5h6.2l.7-8.5"/></svg>
+        </button>
+
+        <span class="tb-sep"></span>
+
+        <button class="tb-act" id="btnResetZoom" title="恢复原始大小 (0)">1:1</button>
+        <button class="tb-act" id="btnSaveOut" title="保存图片 (Ctrl+S)">
+          <svg viewBox="0 0 16 16" style="color:#7dd3fc;"><path d="M8 2.5v7.5"/><polyline points="5 7.5 8 10.5 11 7.5"/><path d="M2.5 11.5v2h11v-2"/></svg>
+          <span>保存</span>
+        </button>
+        <button class="tb-act primary" id="btnCopyOut" title="复制图片 (Ctrl+C)">
+          <svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>
+          <span>复制</span>
+        </button>
+
+        <span class="tb-sep"></span>
+
+        <button class="tb-btn danger" id="btnCloseWin" title="关闭贴图 (Esc)">
+          <svg viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+        </button>
+      </div>
+
+      <div class="style-bar" id="styleBar">
+        <div class="sz-group" id="ctlStrokeWidth">
+          <button class="sz-btn" data-sz="2" title="细 2px"><span class="sz-dot" style="width:6px;height:6px;"></span></button>
+          <button class="sz-btn active" data-sz="4" title="中 4px"><span class="sz-dot" style="width:8px;height:8px;"></span></button>
+          <button class="sz-btn" data-sz="7" title="粗 7px"><span class="sz-dot" style="width:11px;height:11px;"></span></button>
+          <button class="sz-btn" data-sz="10" title="特粗 10px"><span class="sz-dot" style="width:14px;height:14px;"></span></button>
+        </div>
+        <label class="ctl" id="ctlMainColor">
+          <span id="lblMainColor">颜色</span>
+          <span class="color-chip" id="chipMainColor" style="background:#ef4444;">
+            <input type="color" id="inpMainColor" value="#ef4444" />
+          </span>
+        </label>
+        <span class="ctl" id="ctlShapeFill" style="display:none;">
+          <span>背景色</span>
+          <span class="color-chip" id="chipShapeFill" style="background:#38bdf8;">
+            <input type="color" id="inpShapeFill" value="#38bdf8" />
+          </span>
+          <span>透明度</span>
+          <input type="range" id="rngShapeOpacity" min="0" max="100" value="0" />
+          <span class="mono-val" id="lblShapeOpacity">0%</span>
+        </span>
+        <span class="ctl" id="ctlTextProps" style="display:none;">
+          <select id="selFontFamily" title="字体">
+            <option value='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'>系统默认</option>
+            <option value='"Microsoft YaHei", "PingFang SC", sans-serif'>微软雅黑</option>
+            <option value='Georgia, "Songti SC", "SimSun", serif'>衬线宋体</option>
+            <option value='"KaiTi", "STKaiti", serif'>楷体</option>
+            <option value='ui-monospace, SFMono-Regular, Consolas, monospace'>等宽代码</option>
+          </select>
+          <select id="selFontSize" title="字号">
+            <option value="14">14px</option>
+            <option value="18">18px</option>
+            <option value="22" selected>22px</option>
+            <option value="28">28px</option>
+            <option value="36">36px</option>
+            <option value="48">48px</option>
+            <option value="64">64px</option>
+          </select>
+          <span>背景</span>
+          <span class="color-chip" id="chipTextBg" style="background:#0f172a;">
+            <input type="color" id="inpTextBg" value="#0f172a" />
+          </span>
+          <input type="range" id="rngTextBgOpacity" min="0" max="100" value="0" />
+          <span class="mono-val" id="lblTextBgOpacity">0%</span>
+        </span>
+        <span class="ctl" id="ctlBlurStrength" style="display:none;">
+          <span id="lblBlurName">模糊强度</span>
+          <input type="range" id="rngBlurStrength" min="6" max="32" value="14" />
+          <span class="mono-val" id="lblBlurStrength">14</span>
+        </span>
+        <span class="ctl" id="ctlStepNext" style="display:none;">
+          <span>标号</span>
+          <input type="text" id="inpStepVal" value="1" style="width:50px;text-align:center;" />
+          <button class="mini-btn" id="btnStepReset">重置1</button>
+        </span>
+        <span class="ctl" id="ctlEraserSize" style="display:none;">
+          <span>橡皮大小</span>
+          <input type="range" id="rngEraserSize" min="8" max="64" value="24" />
+          <span class="mono-val" id="lblEraserSize">24px</span>
+          <span style="color:#94a3b8;">· 双击橡皮擦可一键清空</span>
+        </span>
+      </div>
+    </div>
+  </div>
+
+  <div class="inline-pop" id="inlinePop">
+    <input type="text" id="inlineInput" placeholder="输入文字，回车确认" />
+    <button class="mini-btn" id="inlineOk" style="background:#38bdf8;border-color:#38bdf8;color:#020617;font-weight:600;">确定</button>
+    <button class="mini-btn" id="inlineCancel">取消</button>
+  </div>
+
+  <div class="modal-bg" id="clearModal">
+    <div class="modal-card">
+      <div class="modal-title">确认清空所有标注？</div>
+      <div class="modal-desc" id="clearModalDesc">清空后可通过 Ctrl+Z 撤销恢复。</div>
+      <div class="modal-actions">
+        <button class="mbtn" id="btnClearCancel">取消</button>
+        <button class="mbtn danger" id="btnClearConfirm">确认清空</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="hud-pill" id="hudPill"></div>
+
+  <script>
+  (function() {
+    var IMG_DATA_URL = "__DATA_URL__";
+    var IMG_W = __IMG_W__;
+    var IMG_H = __IMG_H__;
+    var INIT_W = __INIT_W__;
+    var INIT_H = __INIT_H__;
+
+    var stage = document.getElementById('stage');
+    var pinBox = document.getElementById('pinBox');
+    var canvas = document.getElementById('mainCanvas');
+    var ctx = canvas.getContext('2d');
+    var floatToolbar = document.getElementById('floatToolbar');
+    var styleBar = document.getElementById('styleBar');
+    var hudPill = document.getElementById('hudPill');
+
+    var baseImg = new Image();
+    var baseCanvas = document.createElement('canvas');
+    var annotLayer = document.createElement('canvas');
+
+    var geom = {
+      imgX: 0,
+      imgY: 0,
+      dispW: INIT_W,
+      dispH: INIT_H,
+      winX: 0,
+      winY: 0,
+      winW: INIT_W,
+      winH: INIT_H,
+      imgOffX: 0,
+      imgOffY: 0,
+      workArea: { x: 0, y: 0, width: window.screen.availWidth || 1920, height: window.screen.availHeight || 1080 },
+      initialized: false
+    };
+
+    var state = {
+      toolbarOpen: false,
+      opacity: 1,
+      tool: null,
+      color: '#ef4444',
+      coverColor: '#0f172a',
+      strokeWidth: 4,
+      fillColor: '#38bdf8',
+      fillOpacity: 0,
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+      fontSize: 22,
+      textBgColor: '#0f172a',
+      textBgOpacity: 0,
+      blurStrength: 14,
+      eraserSize: 24,
+      stepValue: '1',
+      annotations: [],
+      redoStack: [],
+      draft: null,
+      selectedId: null,
+      dragMove: null,
+      winDrag: null,
+      cursorPt: null,
+      inlineState: null
+    };
+
+    var boundsTimer = null;
+    function pushWindowBounds(x, y, w, h) {
+      geom.winX = Math.round(x);
+      geom.winY = Math.round(y);
+      geom.winW = Math.max(48, Math.round(w));
+      geom.winH = Math.max(48, Math.round(h));
+      if (window.electronAPI && typeof window.electronAPI.setWindowBounds === 'function') {
+        window.electronAPI.setWindowBounds({
+          x: geom.winX,
+          y: geom.winY,
+          width: geom.winW,
+          height: geom.winH
+        });
+      }
+    }
+
+    function applyLayout(syncWindow) {
+      var wa = geom.workArea;
+      var dispW = Math.max(48, Math.round(geom.dispW));
+      var dispH = Math.max(48, Math.round(geom.dispH));
+      geom.dispW = dispW;
+      geom.dispH = dispH;
+
+      if (!state.toolbarOpen) {
+        geom.imgOffX = 0;
+        geom.imgOffY = 0;
+        pinBox.style.left = '0px';
+        pinBox.style.top = '0px';
+        pinBox.style.width = dispW + 'px';
+        pinBox.style.height = dispH + 'px';
+        floatToolbar.classList.remove('visible');
+        if (syncWindow) {
+          pushWindowBounds(geom.imgX, geom.imgY, dispW, dispH);
+        }
+        return;
+      }
+
+      var tbMinW = Math.min(Math.max(420, wa.width - 16), 748);
+      var tbH = 104;
+      var gap = 8;
+
+      var spaceBelow = (wa.y + wa.height) - (geom.imgY + dispH);
+      var spaceAbove = geom.imgY - wa.y;
+      var place = 'bottom';
+      if (spaceBelow >= tbH + gap + 6) {
+        place = 'bottom';
+      } else if (spaceAbove >= tbH + gap + 6) {
+        place = 'top';
+      } else {
+        place = 'overlay';
+      }
+
+      var targetWinW = Math.min(wa.width - 8, Math.max(dispW, tbMinW));
+      var winX = geom.imgX;
+      if (winX + targetWinW > wa.x + wa.width - 4) {
+        winX = Math.max(wa.x + 4, (wa.x + wa.width - 4) - targetWinW);
+      }
+      if (winX > geom.imgX) winX = geom.imgX;
+      var imgOffX = Math.max(0, geom.imgX - winX);
+      targetWinW = Math.max(targetWinW, imgOffX + dispW);
+
+      var winY = geom.imgY;
+      var imgOffY = 0;
+      var targetWinH = dispH;
+      var tbLeft = Math.max(0, Math.min(imgOffX, targetWinW - tbMinW));
+      var tbTop = 0;
+
+      if (place === 'bottom') {
+        winY = geom.imgY;
+        imgOffY = 0;
+        targetWinH = dispH + gap + tbH;
+        tbTop = dispH + gap;
+      } else if (place === 'top') {
+        winY = geom.imgY - (tbH + gap);
+        imgOffY = tbH + gap;
+        targetWinH = dispH + gap + tbH;
+        tbTop = 0;
+      } else {
+        winY = geom.imgY;
+        imgOffY = 0;
+        targetWinH = Math.max(dispH, tbH + 16);
+        tbTop = Math.max(6, dispH - tbH - 8);
+      }
+
+      geom.imgOffX = imgOffX;
+      geom.imgOffY = imgOffY;
+      pinBox.style.left = imgOffX + 'px';
+      pinBox.style.top = imgOffY + 'px';
+      pinBox.style.width = dispW + 'px';
+      pinBox.style.height = dispH + 'px';
+
+      floatToolbar.style.left = Math.round(tbLeft) + 'px';
+      floatToolbar.style.top = Math.round(tbTop) + 'px';
+      floatToolbar.style.maxWidth = Math.max(260, targetWinW - Math.round(tbLeft) - 4) + 'px';
+      floatToolbar.classList.add('visible');
+
+      if (syncWindow) {
+        pushWindowBounds(winX, winY, targetWinW, targetWinH);
+      }
+    }
+
+    async function syncBoundsFromNative() {
+      if (window.electronAPI && typeof window.electronAPI.getWindowBounds === 'function') {
+        try {
+          var b = await window.electronAPI.getWindowBounds();
+          if (b) {
+            geom.workArea = b.workArea || geom.workArea;
+            if (!geom.initialized) {
+              geom.imgX = b.x;
+              geom.imgY = b.y;
+              geom.dispW = INIT_W;
+              geom.dispH = INIT_H;
+              geom.initialized = true;
+              applyLayout(true);
+            } else {
+              geom.winX = b.x;
+              geom.winY = b.y;
+              geom.imgX = b.x + geom.imgOffX;
+              geom.imgY = b.y + geom.imgOffY;
+            }
+          }
+        } catch (e) {}
+      } else if (!geom.initialized) {
+        geom.initialized = true;
+        applyLayout(false);
+      }
+    }
+
+    function showHud(msg) {
+      hudPill.textContent = msg;
+      hudPill.style.left = Math.round(geom.imgOffX + geom.dispW / 2) + 'px';
+      hudPill.style.top = Math.round(geom.imgOffY + geom.dispH / 2) + 'px';
+      hudPill.classList.add('show');
+      clearTimeout(hudPill._t);
+      hudPill._t = setTimeout(function() { hudPill.classList.remove('show'); }, 850);
+    }
+
+    function closePinWindow() {
+      if (window.electronAPI && typeof window.electronAPI.close === 'function') {
+        window.electronAPI.close();
+      } else {
+        window.close();
+      }
+    }
+
+    async function execHostCmd(cmd, arg) {
+      if (window.electronAPI && typeof window.electronAPI.executeHostCommand === 'function') {
+        return window.electronAPI.executeHostCommand(cmd, arg);
+      }
+      if (window.obox && window.obox.commands && window.obox.commands.executeCommand) {
+        return arg === undefined
+          ? window.obox.commands.executeCommand(cmd)
+          : window.obox.commands.executeCommand(cmd, arg);
+      }
+      return null;
+    }
+
+    function drawRoundRect(c, x, y, w, h, r) {
+      var rx = w < 0 ? x + w : x;
+      var ry = h < 0 ? y + h : y;
+      var rw = Math.abs(w);
+      var rh = Math.abs(h);
+      var rad = Math.min(r, rw / 2, rh / 2);
+      c.beginPath();
+      c.moveTo(rx + rad, ry);
+      c.arcTo(rx + rw, ry, rx + rw, ry + rh, rad);
+      c.arcTo(rx + rw, ry + rh, rx, ry + rh, rad);
+      c.arcTo(rx, ry + rh, rx, ry, rad);
+      c.arcTo(rx, ry, rx + rw, ry, rad);
+      c.closePath();
+    }
+
+    function hexToRgba(hex, alpha) {
+      var clean = String(hex || '#000000').replace('#', '');
+      if (clean.length === 3) clean = clean[0]+clean[0]+clean[1]+clean[1]+clean[2]+clean[2];
+      var n = parseInt(clean, 16);
+      if (isNaN(n)) return 'rgba(0,0,0,' + alpha + ')';
+      return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + alpha + ')';
+    }
+
+    function nextStepVal(cur) {
+      var m = String(cur || '').trim().match(/^(\D*)(\d+)(\D*)$/);
+      return m ? (m[1] + String(parseInt(m[2], 10) + 1) + m[3]) : (cur || '1');
+    }
+
+    function getImgPoint(e) {
+      var r = canvas.getBoundingClientRect();
+      var sx = IMG_W / Math.max(1, r.width);
+      var sy = IMG_H / Math.max(1, r.height);
+      return {
+        x: Math.max(0, Math.min(IMG_W, (e.clientX - r.left) * sx)),
+        y: Math.max(0, Math.min(IMG_H, (e.clientY - r.top) * sy))
+      };
+    }
+
+    function applyBlurOrMosaic(targetCtx, a) {
+      var rx = Math.max(0, Math.round(Math.min(a.x, a.x + a.w)));
+      var ry = Math.max(0, Math.round(Math.min(a.y, a.y + a.h)));
+      var rw = Math.min(IMG_W - rx, Math.round(Math.abs(a.w)));
+      var rh = Math.min(IMG_H - ry, Math.round(Math.abs(a.h)));
+      if (rw < 2 || rh < 2) return;
+      var strength = Math.max(4, Math.min(36, a.strength || 14));
+      if (a.type === 'mosaic') {
+        var blk = Math.max(4, Math.round(strength * 0.85));
+        var sw = Math.max(1, Math.round(rw / blk));
+        var sh = Math.max(1, Math.round(rh / blk));
+        var tmp = document.createElement('canvas');
+        tmp.width = sw; tmp.height = sh;
+        var tctx = tmp.getContext('2d');
+        tctx.imageSmoothingEnabled = true;
+        tctx.drawImage(baseCanvas, rx, ry, rw, rh, 0, 0, sw, sh);
+        targetCtx.save();
+        targetCtx.imageSmoothingEnabled = false;
+        targetCtx.drawImage(tmp, 0, 0, sw, sh, rx, ry, rw, rh);
+        targetCtx.restore();
+      } else {
+        targetCtx.save();
+        targetCtx.beginPath();
+        targetCtx.rect(rx, ry, rw, rh);
+        targetCtx.clip();
+        targetCtx.filter = 'blur(' + Math.max(4, Math.round(strength * 0.75)) + 'px)';
+        targetCtx.drawImage(baseCanvas, 0, 0);
+        targetCtx.filter = 'none';
+        targetCtx.restore();
+      }
+    }
+
+    function drawAnn(c, a) {
+      c.save();
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+      if (a.type === 'eraser') {
+        var pts = a.points || [];
+        if (pts.length > 0) {
+          c.globalCompositeOperation = 'destination-out';
+          c.strokeStyle = 'rgba(0,0,0,1)';
+          c.fillStyle = 'rgba(0,0,0,1)';
+          c.lineWidth = a.eraserSize || 24;
+          if (pts.length === 1) {
+            c.beginPath();
+            c.arc(pts[0].x, pts[0].y, (a.eraserSize || 24) / 2, 0, Math.PI * 2);
+            c.fill();
+          } else {
+            c.beginPath();
+            c.moveTo(pts[0].x, pts[0].y);
+            for (var i = 1; i < pts.length; i++) c.lineTo(pts[i].x, pts[i].y);
+            c.stroke();
+          }
+        }
+        c.restore();
+        return;
+      }
+      if (a.type === 'rect') {
+        var rx = a.w < 0 ? a.x + a.w : a.x;
+        var ry = a.h < 0 ? a.y + a.h : a.y;
+        var rw = Math.abs(a.w), rh = Math.abs(a.h);
+        if (a.fillColor && a.fillOpacity > 0) {
+          c.fillStyle = hexToRgba(a.fillColor, a.fillOpacity);
+          c.fillRect(rx, ry, rw, rh);
+        }
+        c.strokeStyle = a.color;
+        c.lineWidth = a.strokeWidth;
+        c.strokeRect(rx, ry, rw, rh);
+      } else if (a.type === 'roundRect') {
+        drawRoundRect(c, a.x, a.y, a.w, a.h, Math.min(20, Math.min(Math.abs(a.w), Math.abs(a.h)) * 0.22));
+        if (a.fillColor && a.fillOpacity > 0) {
+          c.fillStyle = hexToRgba(a.fillColor, a.fillOpacity);
+          c.fill();
+        }
+        c.strokeStyle = a.color;
+        c.lineWidth = a.strokeWidth;
+        c.stroke();
+      } else if (a.type === 'ellipse') {
+        c.beginPath();
+        c.ellipse(a.x + a.w / 2, a.y + a.h / 2, Math.abs(a.w / 2), Math.abs(a.h / 2), 0, 0, Math.PI * 2);
+        if (a.fillColor && a.fillOpacity > 0) {
+          c.fillStyle = hexToRgba(a.fillColor, a.fillOpacity);
+          c.fill();
+        }
+        c.strokeStyle = a.color;
+        c.lineWidth = a.strokeWidth;
+        c.stroke();
+      } else if (a.type === 'cover') {
+        var cx = a.w < 0 ? a.x + a.w : a.x;
+        var cy = a.h < 0 ? a.y + a.h : a.y;
+        c.fillStyle = a.color;
+        c.fillRect(cx, cy, Math.abs(a.w), Math.abs(a.h));
+      } else if (a.type === 'line') {
+        c.strokeStyle = a.color;
+        c.lineWidth = a.strokeWidth;
+        c.beginPath();
+        c.moveTo(a.x, a.y);
+        c.lineTo(a.x2, a.y2);
+        c.stroke();
+      } else if (a.type === 'arrow') {
+        var dx = a.x2 - a.x, dy = a.y2 - a.y;
+        var ang = Math.atan2(dy, dx);
+        var head = Math.max(12, a.strokeWidth * 4.2);
+        c.strokeStyle = a.color;
+        c.fillStyle = a.color;
+        c.lineWidth = a.strokeWidth;
+        c.beginPath();
+        c.moveTo(a.x, a.y);
+        c.lineTo(a.x2 - Math.cos(ang) * head * 0.65, a.y2 - Math.sin(ang) * head * 0.65);
+        c.stroke();
+        c.beginPath();
+        c.moveTo(a.x2, a.y2);
+        c.lineTo(a.x2 - head * Math.cos(ang - Math.PI / 6.5), a.y2 - head * Math.sin(ang - Math.PI / 6.5));
+        c.lineTo(a.x2 - head * Math.cos(ang + Math.PI / 6.5), a.y2 - head * Math.sin(ang + Math.PI / 6.5));
+        c.closePath();
+        c.fill();
+      } else if (a.type === 'pen' || a.type === 'highlighter') {
+        var ps = a.points || [];
+        if (ps.length > 0) {
+          c.strokeStyle = a.color;
+          c.lineWidth = a.type === 'highlighter' ? Math.max(12, a.strokeWidth * 4) : a.strokeWidth;
+          c.globalAlpha = a.type === 'highlighter' ? 0.36 : 1;
+          c.beginPath();
+          c.moveTo(ps[0].x, ps[0].y);
+          for (var j = 1; j < ps.length; j++) c.lineTo(ps[j].x, ps[j].y);
+          c.stroke();
+        }
+      } else if (a.type === 'step') {
+        var r = a.radius || 16;
+        c.beginPath();
+        c.arc(a.x, a.y, r, 0, Math.PI * 2);
+        c.fillStyle = a.color;
+        c.fill();
+        c.lineWidth = 2;
+        c.strokeStyle = '#ffffff';
+        c.stroke();
+        c.fillStyle = '#ffffff';
+        var txt = String(a.text || '1');
+        var fs = Math.max(11, Math.round(r * (txt.length > 2 ? 0.85 : 1.15)));
+        c.font = '700 ' + fs + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        c.fillText(txt, a.x, a.y + 0.5);
+      } else if (a.type === 'text') {
+        var fsz = a.fontSize || 22;
+        var ff = a.fontFamily || state.fontFamily;
+        c.font = '600 ' + fsz + 'px ' + ff;
+        c.textAlign = 'left';
+        c.textBaseline = 'top';
+        var tw = c.measureText(a.text || '').width;
+        var padX = Math.max(4, Math.round(fsz * 0.22));
+        var padY = Math.max(2, Math.round(fsz * 0.12));
+        if (a.textBgColor && a.textBgOpacity > 0) {
+          drawRoundRect(c, a.x - padX, a.y - padY, tw + padX * 2, fsz * 1.25 + padY * 2, 5);
+          c.fillStyle = hexToRgba(a.textBgColor, a.textBgOpacity);
+          c.fill();
+        }
+        c.fillStyle = a.color;
+        c.fillText(a.text || '', a.x, a.y);
+      }
+      c.restore();
+    }
+
+    function annBounds(a) {
+      if (a.type === 'rect' || a.type === 'roundRect' || a.type === 'ellipse' || a.type === 'blur' || a.type === 'mosaic' || a.type === 'cover') {
+        return { x: Math.min(a.x, a.x + a.w), y: Math.min(a.y, a.y + a.h), w: Math.abs(a.w), h: Math.abs(a.h) };
+      }
+      if (a.type === 'line' || a.type === 'arrow') {
+        return { x: Math.min(a.x, a.x2), y: Math.min(a.y, a.y2), w: Math.abs(a.x2 - a.x), h: Math.abs(a.y2 - a.y) };
+      }
+      if (a.type === 'step') {
+        var r = a.radius || 16;
+        return { x: a.x - r, y: a.y - r, w: r * 2, h: r * 2 };
+      }
+      if (a.type === 'text') {
+        ctx.save();
+        ctx.font = '600 ' + (a.fontSize || 22) + 'px ' + (a.fontFamily || state.fontFamily);
+        var w = Math.max(24, ctx.measureText(a.text || '').width);
+        ctx.restore();
+        return { x: a.x, y: a.y, w: w, h: (a.fontSize || 22) * 1.3 };
+      }
+      var pts = a.points || [];
+      if (!pts.length) return { x: 0, y: 0, w: 0, h: 0 };
+      var minX = pts[0].x, maxX = pts[0].x, minY = pts[0].y, maxY = pts[0].y;
+      for (var i = 1; i < pts.length; i++) {
+        if (pts[i].x < minX) minX = pts[i].x;
+        if (pts[i].x > maxX) maxX = pts[i].x;
+        if (pts[i].y < minY) minY = pts[i].y;
+        if (pts[i].y > maxY) maxY = pts[i].y;
+      }
+      return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    }
+
+    function hitTest(a, x, y) {
+      if (a.type === 'eraser') return false;
+      var b = annBounds(a);
+      var pad = 8;
+      return x >= b.x - pad && x <= b.x + b.w + pad && y >= b.y - pad && y <= b.y + b.h + pad;
+    }
+
+    function translateAnn(a, dx, dy) {
+      if (a.type === 'pen' || a.type === 'highlighter' || a.type === 'eraser') {
+        for (var i = 0; i < (a.points || []).length; i++) {
+          a.points[i].x += dx; a.points[i].y += dy;
+        }
+      } else if (a.type === 'line' || a.type === 'arrow') {
+        a.x += dx; a.y += dy; a.x2 += dx; a.y2 += dy;
+      } else {
+        a.x += dx; a.y += dy;
+      }
+    }
+
+    function render(forExport) {
+      if (!baseCanvas.width || !baseCanvas.height) return;
+      ctx.clearRect(0, 0, IMG_W, IMG_H);
+      ctx.drawImage(baseCanvas, 0, 0);
+      var all = state.draft ? state.annotations.concat([state.draft]) : state.annotations;
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].type === 'blur' || all[i].type === 'mosaic') {
+          applyBlurOrMosaic(ctx, all[i]);
+        }
+      }
+      var lctx = annotLayer.getContext('2d');
+      lctx.clearRect(0, 0, IMG_W, IMG_H);
+      for (var j = 0; j < all.length; j++) {
+        if (all[j].type !== 'blur' && all[j].type !== 'mosaic') {
+          drawAnn(lctx, all[j]);
+        }
+      }
+      ctx.drawImage(annotLayer, 0, 0);
+
+      if (!forExport && state.tool === 'select' && state.selectedId) {
+        var found = state.annotations.find(function(x) { return x.id === state.selectedId; });
+        if (found) {
+          var b = annBounds(found);
+          ctx.save();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([6, 4]);
+          ctx.strokeRect(b.x - 4, b.y - 4, b.w + 8, b.h + 8);
+          ctx.restore();
+        }
+      }
+      if (!forExport && state.tool === 'eraser' && state.cursorPt) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(state.cursorPt.x, state.cursorPt.y, state.eraserSize / 2, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255,255,255,0.18)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+      document.getElementById('btnUndo').disabled = state.annotations.length === 0;
+      document.getElementById('btnRedo').disabled = state.redoStack.length === 0;
+      document.getElementById('btnClearAll').disabled = state.annotations.length === 0;
+    }
+
+    function flattenPng() {
+      render(true);
+      var out = canvas.toDataURL('image/png');
+      render(false);
+      return out;
+    }
+
+    function updateStyleBar() {
+      var t = state.tool;
+      var showStyle = Boolean(t && t !== 'select');
+      styleBar.classList.toggle('visible', showStyle);
+      if (!showStyle) return;
+      var isShape = (t === 'rect' || t === 'roundRect' || t === 'ellipse');
+      var isBlur = (t === 'blur' || t === 'mosaic');
+      document.getElementById('ctlStrokeWidth').style.display = (t === 'text' || t === 'eraser' || isBlur || t === 'cover') ? 'none' : 'inline-flex';
+      document.getElementById('ctlMainColor').style.display = (isBlur || t === 'eraser') ? 'none' : 'inline-flex';
+      document.getElementById('lblMainColor').textContent = t === 'cover' ? '遮挡色' : (t === 'text' ? '文字色' : '颜色');
+      var col = t === 'cover' ? state.coverColor : state.color;
+      document.getElementById('inpMainColor').value = col;
+      document.getElementById('chipMainColor').style.background = col;
+      document.getElementById('ctlShapeFill').style.display = isShape ? 'inline-flex' : 'none';
+      document.getElementById('ctlTextProps').style.display = t === 'text' ? 'inline-flex' : 'none';
+      document.getElementById('ctlBlurStrength').style.display = isBlur ? 'inline-flex' : 'none';
+      document.getElementById('lblBlurName').textContent = t === 'mosaic' ? '块大小' : '模糊强度';
+      document.getElementById('ctlStepNext').style.display = t === 'step' ? 'inline-flex' : 'none';
+      document.getElementById('ctlEraserSize').style.display = t === 'eraser' ? 'inline-flex' : 'none';
+    }
+
+    function setTool(t) {
+      state.tool = (state.tool === t) ? null : t;
+      var btns = document.querySelectorAll('#mainRow [data-tool]');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].classList.toggle('active', btns[i].getAttribute('data-tool') === state.tool);
+      }
+      pinBox.classList.toggle('annotating', Boolean(state.tool && state.tool !== 'select' && state.tool !== 'eraser'));
+      pinBox.classList.toggle('tool-select', state.tool === 'select');
+      pinBox.classList.toggle('tool-eraser', state.tool === 'eraser');
+      if (state.tool !== 'select') state.selectedId = null;
+      updateStyleBar();
+      render(false);
+    }
+
+    function setToolbarOpen(open) {
+      if (state.toolbarOpen === open) return;
+      state.toolbarOpen = open;
+      if (!open) {
+        state.tool = null;
+        state.selectedId = null;
+        closeInline();
+        var btns = document.querySelectorAll('#mainRow [data-tool]');
+        for (var i = 0; i < btns.length; i++) btns[i].classList.remove('active');
+        pinBox.classList.remove('annotating', 'tool-select', 'tool-eraser');
+        updateStyleBar();
+      }
+      applyLayout(true);
+      render(false);
+    }
+
+    function openInline(mode, imgX, imgY, initVal, targetId) {
+      state.inlineState = { mode: mode, x: imgX, y: imgY, targetId: targetId || null };
+      var pop = document.getElementById('inlinePop');
+      var inp = document.getElementById('inlineInput');
+      var r = canvas.getBoundingClientRect();
+      var sx = r.width / Math.max(1, IMG_W);
+      var sy = r.height / Math.max(1, IMG_H);
+      pop.style.left = Math.max(6, Math.min(window.innerWidth - 260, Math.round(r.left + imgX * sx))) + 'px';
+      pop.style.top = Math.max(6, Math.min(window.innerHeight - 46, Math.round(r.top + imgY * sy - 16))) + 'px';
+      inp.value = initVal || '';
+      inp.style.fontFamily = mode === 'edit-step' ? 'sans-serif' : state.fontFamily;
+      inp.style.fontSize = mode === 'edit-step' ? '14px' : Math.max(13, Math.min(24, Math.round(state.fontSize * 0.72))) + 'px';
+      inp.style.color = mode === 'edit-step' ? '#f8fafc' : state.color;
+      inp.style.background = (mode !== 'edit-step' && state.textBgOpacity > 0) ? hexToRgba(state.textBgColor, state.textBgOpacity) : 'transparent';
+      pop.classList.add('visible');
+      setTimeout(function() { inp.focus(); inp.select(); }, 0);
+    }
+
+    function closeInline() {
+      state.inlineState = null;
+      document.getElementById('inlinePop').classList.remove('visible');
+    }
+
+    function commitInline() {
+      var st = state.inlineState;
+      if (!st) return;
+      var val = document.getElementById('inlineInput').value.trim();
+      closeInline();
+      if (!val) return;
+      state.redoStack = [];
+      if (st.mode === 'new-text') {
+        state.annotations.push({
+          id: 'a-' + Date.now(), type: 'text', x: st.x, y: st.y, text: val,
+          color: state.color, fontFamily: state.fontFamily, fontSize: state.fontSize,
+          textBgColor: state.textBgColor, textBgOpacity: state.textBgOpacity
+        });
+      } else if (st.mode === 'edit-text' && st.targetId) {
+        var tItem = state.annotations.find(function(x) { return x.id === st.targetId; });
+        if (tItem) {
+          tItem.text = val;
+          tItem.color = state.color;
+          tItem.fontFamily = state.fontFamily;
+          tItem.fontSize = state.fontSize;
+          tItem.textBgColor = state.textBgColor;
+          tItem.textBgOpacity = state.textBgOpacity;
+        }
+      } else if (st.mode === 'edit-step' && st.targetId) {
+        var sItem = state.annotations.find(function(x) { return x.id === st.targetId; });
+        if (sItem) sItem.text = val;
+      }
+      render(false);
+    }
+
+    function openClearModal() {
+      if (state.annotations.length === 0) return;
+      document.getElementById('clearModalDesc').textContent = '当前共有 ' + state.annotations.length + ' 处标注，清空后可通过 Ctrl+Z 撤销恢复。';
+      document.getElementById('clearModal').classList.add('visible');
+    }
+    function closeClearModal() {
+      document.getElementById('clearModal').classList.remove('visible');
+    }
+
+    function zoomByFactor(factor, clientX, clientY) {
+      var wa = geom.workArea;
+      var aspect = IMG_W / Math.max(1, IMG_H);
+      var maxW = Math.round(wa.width * 0.92);
+      var maxH = Math.round(wa.height * 0.92);
+      var minDim = 64;
+      var oldW = geom.dispW;
+      var oldH = geom.dispH;
+      var targetW = oldW * factor;
+      var targetH = targetW / aspect;
+
+      var maxZoomW = Math.min(maxW, IMG_W * 4);
+      var maxZoomH = Math.min(maxH, IMG_H * 4);
+      var minZoomW = Math.max(minDim, Math.min(IMG_W, Math.round(IMG_W * 0.1)));
+      var minZoomH = Math.max(minDim, Math.min(IMG_H, Math.round(IMG_H * 0.1)));
+
+      if (targetW > maxZoomW) { targetW = maxZoomW; targetH = targetW / aspect; }
+      if (targetH > maxZoomH) { targetH = maxZoomH; targetW = targetH * aspect; }
+      if (targetW < minZoomW && targetH < minZoomH) {
+        if (aspect >= 1) { targetW = minZoomW; targetH = targetW / aspect; }
+        else { targetH = minZoomH; targetW = targetH * aspect; }
+      }
+
+      targetW = Math.max(48, Math.round(targetW));
+      targetH = Math.max(48, Math.round(targetH));
+      if (targetW === oldW && targetH === oldH) return;
+
+      var relX = typeof clientX === 'number' ? Math.max(0, Math.min(1, (clientX - geom.imgOffX) / Math.max(1, oldW))) : 0.5;
+      var relY = typeof clientY === 'number' ? Math.max(0, Math.min(1, (clientY - geom.imgOffY) / Math.max(1, oldH))) : 0.5;
+      geom.imgX = Math.round(geom.imgX - (targetW - oldW) * relX);
+      geom.imgY = Math.round(geom.imgY - (targetH - oldH) * relY);
+      geom.dispW = targetW;
+      geom.dispH = targetH;
+      applyLayout(true);
+      var pct = Math.round((targetW / Math.max(1, IMG_W)) * 100);
+      showHud(pct + '%');
+    }
+
+    function resetZoom100() {
+      var wa = geom.workArea;
+      var maxW = Math.round(wa.width * 0.88);
+      var maxH = Math.round(wa.height * 0.88);
+      var scale = Math.min(1, maxW / Math.max(1, IMG_W), maxH / Math.max(1, IMG_H));
+      var targetW = Math.max(48, Math.round(IMG_W * scale));
+      var targetH = Math.max(48, Math.round(IMG_H * scale));
+      geom.imgX = Math.round(geom.imgX + (geom.dispW - targetW) / 2);
+      geom.imgY = Math.round(geom.imgY + (geom.dispH - targetH) / 2);
+      geom.dispW = targetW;
+      geom.dispH = targetH;
+      applyLayout(true);
+      showHud(Math.round((targetW / Math.max(1, IMG_W)) * 100) + '%');
+    }
+
+    var toolBtns = document.querySelectorAll('#mainRow [data-tool]');
+    for (var ti = 0; ti < toolBtns.length; ti++) {
+      (function(btn) {
+        btn.addEventListener('click', function() { setTool(btn.getAttribute('data-tool')); });
+      })(toolBtns[ti]);
+    }
+    document.getElementById('btnEraserTool').addEventListener('dblclick', function(e) {
+      e.stopPropagation();
+      openClearModal();
+    });
+
+    var szBtns = document.querySelectorAll('#ctlStrokeWidth .sz-btn');
+    for (var si = 0; si < szBtns.length; si++) {
+      (function(btn) {
+        btn.addEventListener('click', function() {
+          state.strokeWidth = parseInt(btn.getAttribute('data-sz'), 10) || 4;
+          for (var k = 0; k < szBtns.length; k++) szBtns[k].classList.toggle('active', szBtns[k] === btn);
+        });
+      })(szBtns[si]);
+    }
+
+    document.getElementById('inpMainColor').addEventListener('input', function(e) {
+      var v = e.target.value;
+      if (state.tool === 'cover') state.coverColor = v; else state.color = v;
+      document.getElementById('chipMainColor').style.background = v;
+    });
+    document.getElementById('inpShapeFill').addEventListener('input', function(e) {
+      state.fillColor = e.target.value;
+      document.getElementById('chipShapeFill').style.background = e.target.value;
+      if (state.fillOpacity === 0) {
+        state.fillOpacity = 0.35;
+        document.getElementById('rngShapeOpacity').value = '35';
+        document.getElementById('lblShapeOpacity').textContent = '35%';
+      }
+    });
+    document.getElementById('rngShapeOpacity').addEventListener('input', function(e) {
+      var v = parseInt(e.target.value, 10) || 0;
+      state.fillOpacity = v / 100;
+      document.getElementById('lblShapeOpacity').textContent = v + '%';
+    });
+    document.getElementById('selFontFamily').addEventListener('change', function(e) { state.fontFamily = e.target.value; });
+    document.getElementById('selFontSize').addEventListener('change', function(e) { state.fontSize = parseInt(e.target.value, 10) || 22; });
+    document.getElementById('inpTextBg').addEventListener('input', function(e) {
+      state.textBgColor = e.target.value;
+      document.getElementById('chipTextBg').style.background = e.target.value;
+      if (state.textBgOpacity === 0) {
+        state.textBgOpacity = 0.75;
+        document.getElementById('rngTextBgOpacity').value = '75';
+        document.getElementById('lblTextBgOpacity').textContent = '75%';
+      }
+    });
+    document.getElementById('rngTextBgOpacity').addEventListener('input', function(e) {
+      var v = parseInt(e.target.value, 10) || 0;
+      state.textBgOpacity = v / 100;
+      document.getElementById('lblTextBgOpacity').textContent = v + '%';
+    });
+    document.getElementById('rngBlurStrength').addEventListener('input', function(e) {
+      state.blurStrength = parseInt(e.target.value, 10) || 14;
+      document.getElementById('lblBlurStrength').textContent = String(state.blurStrength);
+    });
+    document.getElementById('rngEraserSize').addEventListener('input', function(e) {
+      state.eraserSize = parseInt(e.target.value, 10) || 24;
+      document.getElementById('lblEraserSize').textContent = state.eraserSize + 'px';
+    });
+    document.getElementById('inpStepVal').addEventListener('input', function(e) {
+      state.stepValue = e.target.value || '1';
+      document.getElementById('stepIconLbl').textContent = state.stepValue.length <= 2 ? state.stepValue : '#';
+    });
+    document.getElementById('btnStepReset').addEventListener('click', function() {
+      state.stepValue = '1';
+      document.getElementById('inpStepVal').value = '1';
+      document.getElementById('stepIconLbl').textContent = '1';
+    });
+
+    document.getElementById('btnUndo').addEventListener('click', function() {
+      if (!state.annotations.length) return;
+      state.redoStack.push(state.annotations.slice());
+      state.annotations = state.annotations.slice(0, -1);
+      render(false);
+    });
+    document.getElementById('btnRedo').addEventListener('click', function() {
+      if (!state.redoStack.length) return;
+      state.annotations = state.redoStack.pop();
+      render(false);
+    });
+    document.getElementById('btnClearAll').addEventListener('click', openClearModal);
+    document.getElementById('btnClearCancel').addEventListener('click', closeClearModal);
+    document.getElementById('btnClearConfirm').addEventListener('click', function() {
+      if (state.annotations.length) {
+        state.redoStack.push(state.annotations.slice());
+        state.annotations = [];
+        state.selectedId = null;
+      }
+      closeClearModal();
+      render(false);
+    });
+    document.getElementById('inlineOk').addEventListener('click', commitInline);
+    document.getElementById('inlineCancel').addEventListener('click', closeInline);
+    document.getElementById('inlineInput').addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') { e.preventDefault(); commitInline(); }
+      else if (e.key === 'Escape') { e.preventDefault(); closeInline(); }
+    });
+
+    document.getElementById('btnResetZoom').addEventListener('click', resetZoom100);
+    document.getElementById('btnCloseWin').addEventListener('click', closePinWindow);
+
+    async function doCopy() {
+      var png = flattenPng();
+      if (window.electronAPI && typeof window.electronAPI.writeClipboardImage === 'function') {
+        await window.electronAPI.writeClipboardImage(png);
+        showHud('已复制');
+        return;
+      }
+      if (window.obox && window.obox.env && window.obox.env.clipboard && window.obox.env.clipboard.writeImage) {
+        await window.obox.env.clipboard.writeImage(png);
+        showHud('已复制');
+      }
+    }
+
+    async function doSave() {
+      var png = flattenPng();
+      if (window.electronAPI && window.electronAPI.showSaveDialog && window.electronAPI.fsWriteBase64File) {
+        var dlg = await window.electronAPI.showSaveDialog({
+          title: '保存贴图',
+          defaultPath: 'pin-' + Date.now() + '.png',
+          filters: [{ name: 'PNG Image', extensions: ['png'] }]
+        });
+        if (dlg && !dlg.canceled && dlg.filePath) {
+          var b64 = png.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+          await window.electronAPI.fsWriteBase64File(dlg.filePath, b64);
+          showHud('已保存');
+        }
+        return;
+      }
+      var res = await execHostCmd('screenshots.saveDataUrl', { dataUrl: png, prefix: 'pin' });
+      if (res && res.ok) showHud('已保存');
+    }
+
+    document.getElementById('btnCopyOut').addEventListener('click', doCopy);
+    document.getElementById('btnSaveOut').addEventListener('click', doSave);
+
+    floatToolbar.addEventListener('mousedown', function(e) { e.stopPropagation(); });
+    floatToolbar.addEventListener('contextmenu', function(e) { e.preventDefault(); e.stopPropagation(); });
+
+    stage.addEventListener('mousedown', function(e) {
+      if (e.target === stage && state.toolbarOpen) {
+        setToolbarOpen(false);
+      }
+    });
+    stage.addEventListener('contextmenu', function(e) {
+      e.preventDefault();
+      if (state.inlineState) { closeInline(); return; }
+      setToolbarOpen(!state.toolbarOpen);
+    });
+
+    pinBox.addEventListener('contextmenu', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (state.inlineState) { closeInline(); return; }
+      setToolbarOpen(!state.toolbarOpen);
+    });
+
+    pinBox.addEventListener('wheel', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.altKey) {
+        state.opacity = Math.max(0.25, Math.min(1, state.opacity + (e.deltaY < 0 ? 0.08 : -0.08)));
+        canvas.style.opacity = String(state.opacity);
+        showHud('透明度 ' + Math.round(state.opacity * 100) + '%');
+        return;
+      }
+      var factor = e.deltaY < 0 ? 1.12 : (1 / 1.12);
+      zoomByFactor(factor, e.clientX, e.clientY);
+    }, { passive: false });
+
+    canvas.addEventListener('mousedown', function(e) {
+      if (e.button !== 0) return;
+      if (state.inlineState) commitInline();
+
+      if (!state.tool) {
+        state.winDrag = {
+          startScreenX: e.screenX,
+          startScreenY: e.screenY,
+          originImgX: geom.imgX,
+          originImgY: geom.imgY,
+          originWinX: geom.winX,
+          originWinY: geom.winY
+        };
+        pinBox.classList.add('dragging');
+        return;
+      }
+
+      var pt = getImgPoint(e);
+      if (state.tool === 'select') {
+        var hit = null;
+        for (var i = state.annotations.length - 1; i >= 0; i--) {
+          if (hitTest(state.annotations[i], pt.x, pt.y)) { hit = state.annotations[i]; break; }
+        }
+        if (hit) {
+          state.selectedId = hit.id;
+          state.dragMove = { id: hit.id, lastX: pt.x, lastY: pt.y };
+        } else {
+          state.selectedId = null;
+        }
+        render(false);
+        return;
+      }
+      if (state.tool === 'step') {
+        state.redoStack = [];
+        state.annotations.push({
+          id: 'a-' + Date.now(), type: 'step', x: pt.x, y: pt.y,
+          text: state.stepValue || '1', color: state.color,
+          radius: Math.max(14, state.strokeWidth * 3 + 6)
+        });
+        state.stepValue = nextStepVal(state.stepValue);
+        document.getElementById('inpStepVal').value = state.stepValue;
+        document.getElementById('stepIconLbl').textContent = state.stepValue.length <= 2 ? state.stepValue : '#';
+        render(false);
+        return;
+      }
+      if (state.tool === 'text') {
+        openInline('new-text', pt.x, pt.y, '');
+        return;
+      }
+      if (state.tool === 'eraser') {
+        state.draft = { id: 'a-' + Date.now(), type: 'eraser', eraserSize: state.eraserSize, points: [pt] };
+        render(false);
+        return;
+      }
+      if (state.tool === 'pen' || state.tool === 'highlighter') {
+        state.draft = { id: 'a-' + Date.now(), type: state.tool, color: state.color, strokeWidth: state.strokeWidth, points: [pt] };
+        render(false);
+        return;
+      }
+      if (state.tool === 'line' || state.tool === 'arrow') {
+        state.draft = { id: 'a-' + Date.now(), type: state.tool, color: state.color, strokeWidth: state.strokeWidth, x: pt.x, y: pt.y, x2: pt.x, y2: pt.y };
+        render(false);
+        return;
+      }
+      state.draft = {
+        id: 'a-' + Date.now(),
+        type: state.tool,
+        color: state.tool === 'cover' ? state.coverColor : state.color,
+        strokeWidth: state.strokeWidth,
+        fillColor: state.fillColor,
+        fillOpacity: state.fillOpacity,
+        strength: state.blurStrength,
+        x: pt.x, y: pt.y, w: 0, h: 0
+      };
+      render(false);
+    });
+
+    canvas.addEventListener('dblclick', function(e) {
+      if (!state.toolbarOpen) return;
+      var pt = getImgPoint(e);
+      for (var i = state.annotations.length - 1; i >= 0; i--) {
+        var a = state.annotations[i];
+        if ((a.type === 'text' || a.type === 'step') && hitTest(a, pt.x, pt.y)) {
+          openInline(a.type === 'text' ? 'edit-text' : 'edit-step', a.x, a.y, a.text || '', a.id);
+          return;
+        }
+      }
+    });
+
+    window.addEventListener('mousemove', function(e) {
+      if (state.winDrag) {
+        var dx = e.screenX - state.winDrag.startScreenX;
+        var dy = e.screenY - state.winDrag.startScreenY;
+        geom.imgX = state.winDrag.originImgX + dx;
+        geom.imgY = state.winDrag.originImgY + dy;
+        var nx = state.winDrag.originWinX + dx;
+        var ny = state.winDrag.originWinY + dy;
+        if (!boundsTimer) {
+          boundsTimer = requestAnimationFrame(function() {
+            boundsTimer = null;
+            pushWindowBounds(nx, ny, geom.winW, geom.winH);
+          });
+        }
+        return;
+      }
+
+      var pt = getImgPoint(e);
+      state.cursorPt = pt;
+      if (state.dragMove) {
+        var item = state.annotations.find(function(x) { return x.id === state.dragMove.id; });
+        if (item) {
+          translateAnn(item, pt.x - state.dragMove.lastX, pt.y - state.dragMove.lastY);
+          state.dragMove.lastX = pt.x;
+          state.dragMove.lastY = pt.y;
+          render(false);
+        }
+        return;
+      }
+      if (!state.draft) {
+        if (state.tool === 'eraser') render(false);
+        return;
+      }
+      if (state.draft.type === 'pen' || state.draft.type === 'highlighter' || state.draft.type === 'eraser') {
+        state.draft.points.push(pt);
+      } else if (state.draft.type === 'line' || state.draft.type === 'arrow') {
+        state.draft.x2 = pt.x; state.draft.y2 = pt.y;
+      } else {
+        state.draft.w = pt.x - state.draft.x;
+        state.draft.h = pt.y - state.draft.y;
+      }
+      render(false);
+    });
+
+    window.addEventListener('mouseup', function() {
+      if (state.winDrag) {
+        state.winDrag = null;
+        pinBox.classList.remove('dragging');
+        syncBoundsFromNative();
+        return;
+      }
+      if (state.dragMove) { state.dragMove = null; return; }
+      if (!state.draft) return;
+      var d = state.draft;
+      state.draft = null;
+      var valid = true;
+      if (d.type === 'line' || d.type === 'arrow') {
+        valid = Math.hypot(d.x2 - d.x, d.y2 - d.y) >= 3;
+      } else if (d.type === 'rect' || d.type === 'roundRect' || d.type === 'ellipse' || d.type === 'blur' || d.type === 'mosaic' || d.type === 'cover') {
+        valid = Math.abs(d.w) >= 3 && Math.abs(d.h) >= 3;
+      }
+      if (valid) {
+        state.redoStack = [];
+        state.annotations.push(d);
+      }
+      render(false);
+    });
+
+    window.addEventListener('keydown', function(e) {
+      if (state.inlineState) return;
+      if (e.key === 'Escape') {
+        if (document.getElementById('clearModal').classList.contains('visible')) {
+          closeClearModal();
+        } else if (state.tool) {
+          setTool(null);
+        } else if (state.toolbarOpen) {
+          setToolbarOpen(false);
+        } else {
+          closePinWindow();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) document.getElementById('btnRedo').click();
+        else document.getElementById('btnUndo').click();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        document.getElementById('btnRedo').click();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        doCopy();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        doSave();
+      } else if (e.key === '0' && !e.ctrlKey && !e.metaKey) {
+        resetZoom100();
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && state.selectedId) {
+        state.redoStack.push(state.annotations.slice());
+        state.annotations = state.annotations.filter(function(x) { return x.id !== state.selectedId; });
+        state.selectedId = null;
+        render(false);
+      }
+    });
+
+    baseImg.onload = function() {
+      IMG_W = baseImg.naturalWidth || IMG_W;
+      IMG_H = baseImg.naturalHeight || IMG_H;
+      canvas.width = IMG_W;
+      canvas.height = IMG_H;
+      baseCanvas.width = IMG_W;
+      baseCanvas.height = IMG_H;
+      annotLayer.width = IMG_W;
+      annotLayer.height = IMG_H;
+      baseCanvas.getContext('2d').drawImage(baseImg, 0, 0);
+      applyLayout(false);
+      syncBoundsFromNative();
+      render(false);
+    };
+    baseImg.src = IMG_DATA_URL;
+  })();
+  </script>
+</body>
+</html>"##;
+
+    template
+        .replace("__DATA_URL__", data_url)
+        .replace("__IMG_W__", &width.to_string())
+        .replace("__IMG_H__", &height.to_string())
+        .replace("__INIT_W__", &init_w.to_string())
+        .replace("__INIT_H__", &init_h.to_string())
+}
+
 fn open_pin_window(
     obox: &OboxApi,
     data_url: &str,
@@ -3621,25 +5160,31 @@ fn open_pin_window(
         })
         .unwrap_or((1440, 900));
 
-    let max_w = ((screen_w as f64) * 0.80).round().clamp(480.0, 1240.0);
-    let max_h = ((screen_h as f64) * 0.84).round().clamp(420.0, 840.0);
+    let max_w = ((screen_w as f64) * 0.84).round().clamp(480.0, 1600.0);
+    let max_h = ((screen_h as f64) * 0.84).round().clamp(420.0, 1080.0);
 
-    // Auto-scale long scrolling captures and large images neatly into viewport
-    let base_w = preferred_bounds
-        .filter(|b| img_h <= img_w.saturating_mul(2))
-        .map(|b| b.width as f64)
-        .unwrap_or(img_w.max(1) as f64);
-    let base_h = preferred_bounds
-        .filter(|b| img_h <= img_w.saturating_mul(2))
-        .map(|b| b.height as f64)
-        .unwrap_or(img_h.max(1) as f64);
-
+    let aspect = (img_w.max(1) as f64) / (img_h.max(1) as f64);
+    let (base_w, base_h) = if let Some(b) = preferred_bounds.filter(|b| img_h <= img_w.saturating_mul(2)) {
+        (b.width.max(48) as f64, b.height.max(48) as f64)
+    } else {
+        (img_w.max(48) as f64, img_h.max(48) as f64)
+    };
     let scale = (max_w / base_w).min(max_h / base_h).min(1.0);
-    let chrome_h = 34.0;
-    let win_w = ((base_w * scale).round() as u32).clamp(320, max_w as u32);
-    let win_h = ((base_h * scale + chrome_h).round() as u32).clamp(220, max_h as u32);
+    let mut win_w = (base_w * scale).round().max(48.0) as u32;
+    let mut win_h = ((win_w as f64) / aspect).round().max(48.0) as u32;
+    if win_h as f64 > max_h {
+        win_h = max_h as u32;
+        win_w = ((win_h as f64) * aspect).round().max(48.0) as u32;
+    }
 
-    let html = build_interactive_image_window_html(data_url, img_w, img_h, false);
+    let init_x = preferred_bounds
+        .map(|b| b.x)
+        .unwrap_or_else(|| ((screen_w.saturating_sub(win_w)) / 2) as i32);
+    let init_y = preferred_bounds
+        .map(|b| b.y)
+        .unwrap_or_else(|| ((screen_h.saturating_sub(win_h)) / 2) as i32);
+
+    let html = build_pin_window_html(data_url, img_w, img_h, win_w, win_h);
     let _ = obox.window.open_window(&OpenNewWindowOptions {
         id: Some(format!("screenshots-pin-{}", now_ms())),
         title: format!("贴图 {}×{}", img_w, img_h),
@@ -3647,11 +5192,15 @@ fn open_pin_window(
         target: Some("floating".to_string()),
         width: Some(win_w),
         height: Some(win_h),
-        x: preferred_bounds.map(|b| b.x),
-        y: preferred_bounds.map(|b| b.y),
-        resizable: Some(true),
+        min_width: Some(48),
+        min_height: Some(48),
+        x: Some(init_x),
+        y: Some(init_y),
+        resizable: Some(false),
         always_on_top: Some(true),
         frame: Some(false),
+        transparent: Some(true),
+        has_shadow: Some(false),
         html: Some(html),
         ..Default::default()
     });
@@ -3801,11 +5350,15 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             target: Some("floating".to_string()),
             width: Some(360),
             height: Some(54),
+            min_width: Some(260),
+            min_height: Some(48),
             x: hud_x,
             y: hud_y,
             resizable: Some(false),
             always_on_top: Some(true),
             frame: Some(false),
+            transparent: Some(true),
+            has_shadow: Some(false),
             html: Some(build_scroll_hud_html()),
             ..Default::default()
         });
