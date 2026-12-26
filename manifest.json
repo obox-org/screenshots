@@ -252,6 +252,30 @@
         "title": "保存图片文件",
         "icon": "Download",
         "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.addRecordingAnnotation",
+        "title": "添加录屏实时标注",
+        "icon": "Pencil",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.listRecordingAnnotations",
+        "title": "获取录屏标注列表",
+        "icon": "List",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.removeRecordingAnnotation",
+        "title": "删除录屏标注",
+        "icon": "Trash2",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.clearRecordingAnnotations",
+        "title": "清空录屏标注",
+        "icon": "Trash2",
+        "category": "Screenshots"
       }
     ],
     "keybindings": [

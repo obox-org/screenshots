@@ -26,7 +26,14 @@ static PENDING_ACTION: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
 static STORAGE_DIR: OnceLock<Mutex<String>> = OnceLock::new();
 static RECORDING_SLOT: OnceLock<Mutex<Option<ActiveRecording>>> = OnceLock::new();
 static PRE_RECORDING_MASKS: OnceLock<Mutex<Vec<MaskRegion>>> = OnceLock::new();
+static PRE_RECORDING_ANNOTATIONS: OnceLock<Mutex<Vec<RecordingAnnotationLayer>>> = OnceLock::new();
 static SCROLL_SLOT: OnceLock<Mutex<Option<ActiveScrollSession>>> = OnceLock::new();
+
+fn normalize_posix_path(raw: &str) -> String {
+    let pass1 = raw.trim().replace('\\', "/");
+    // Extra explicit replacement pass to guarantee Linux '/' path separators everywhere
+    pass1.replace('\\', "/")
+}
 
 fn pending_action_slot() -> &'static Mutex<Option<Value>> {
     PENDING_ACTION.get_or_init(|| Mutex::new(None))
@@ -42,6 +49,10 @@ fn recording_slot() -> &'static Mutex<Option<ActiveRecording>> {
 
 fn pre_recording_masks_slot() -> &'static Mutex<Vec<MaskRegion>> {
     PRE_RECORDING_MASKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn pre_recording_annotations_slot() -> &'static Mutex<Vec<RecordingAnnotationLayer>> {
+    PRE_RECORDING_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn scroll_slot() -> &'static Mutex<Option<ActiveScrollSession>> {
@@ -154,6 +165,13 @@ fn load_config(obox: &OboxApi, ext_id: &str) -> Value {
             }
         }
     }
+    if let Some(obj) = cfg.as_object_mut() {
+        for key in ["saveDirectory", "recordingSaveDirectory"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str).map(normalize_posix_path) {
+                obj.insert(key.to_string(), Value::String(s));
+            }
+        }
+    }
     cfg
 }
 
@@ -161,7 +179,12 @@ fn save_config(obox: &OboxApi, ext_id: &str, patch: &Value) -> Result<Value, Str
     let mut merged = load_config(obox, ext_id);
     if let (Some(base), Some(updates)) = (merged.as_object_mut(), patch.as_object()) {
         for (k, v) in updates {
-            base.insert(k.clone(), v.clone());
+            if (k == "saveDirectory" || k == "recordingSaveDirectory") && v.is_string() {
+                let norm = normalize_posix_path(v.as_str().unwrap_or(""));
+                base.insert(k.clone(), Value::String(norm));
+            } else {
+                base.insert(k.clone(), v.clone());
+            }
         }
     }
     let handle = obox.db.open(ext_id, Some(DB_NAME))?;
@@ -1594,9 +1617,42 @@ fn encode_rgb_to_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8, out: &mut Vec<u8>
         .map_err(|e| format!("JPEG encode error: {e}"))
 }
 
+#[derive(Clone)]
+struct RecordingAnnotationLayer {
+    id: String,
+    label: String,
+    frame: RgbaFrame,
+    data_url: String,
+}
+
+fn annotations_summary_json(list: &[RecordingAnnotationLayer]) -> Vec<Value> {
+    list.iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "label": item.label,
+                "width": item.frame.width,
+                "height": item.frame.height
+            })
+        })
+        .collect()
+}
+
+fn annotations_overlay_json(list: &[RecordingAnnotationLayer]) -> Vec<Value> {
+    list.iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "dataUrl": item.data_url
+            })
+        })
+        .collect()
+}
+
 struct RecordingShared {
     stop_flag: AtomicBool,
     paused_flag: AtomicBool,
+    countdown_done: AtomicBool,
     frame_count: AtomicU32,
     bytes_written: AtomicU64,
     elapsed_ms: AtomicU64,
@@ -1608,6 +1664,7 @@ struct RecordingShared {
     region_bounds: Option<RectI32>,
     show_border: bool,
     masks: Mutex<Vec<MaskRegion>>,
+    annotations: Mutex<Vec<RecordingAnnotationLayer>>,
     last_error: Mutex<Option<String>>,
 }
 
@@ -1618,9 +1675,9 @@ struct ActiveRecording {
 
 fn resolve_recording_dir(rec_dir: Option<&str>, fallback_save_dir: Option<&str>) -> (PathBuf, bool) {
     for cand in [rec_dir, fallback_save_dir].into_iter().flatten() {
-        let trimmed = cand.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
+        let normalized = normalize_posix_path(cand);
+        if !normalized.is_empty() {
+            let p = PathBuf::from(&normalized);
             if fs::create_dir_all(&p).is_ok() {
                 return (p, true);
             }
@@ -1637,10 +1694,23 @@ fn sync_recording_indicator_from_shared(obox: &OboxApi, shared: &RecordingShared
         return;
     };
     let paused = shared.paused_flag.load(Ordering::Relaxed);
+    let countdown_done = shared.countdown_done.load(Ordering::Relaxed);
+    let status = if paused {
+        "paused"
+    } else if !countdown_done {
+        "countdown"
+    } else {
+        "recording"
+    };
     let masks = shared
         .masks
         .lock()
         .map(|g| active_masks_to_overlay_json(&g))
+        .unwrap_or_default();
+    let annotations = shared
+        .annotations
+        .lock()
+        .map(|g| annotations_overlay_json(&g))
         .unwrap_or_default();
     let _ = obox.env.set_recording_indicator(json!({
         "active": true,
@@ -1648,8 +1718,10 @@ fn sync_recording_indicator_from_shared(obox: &OboxApi, shared: &RecordingShared
         "y": b.y,
         "width": b.width,
         "height": b.height,
+        "status": status,
         "paused": paused,
-        "masks": masks
+        "masks": masks,
+        "annotations": annotations
     }));
 }
 
@@ -1729,27 +1801,22 @@ fn start_native_recording(
     let file_path = dir.join(format!("recording-{}.avi", now_ms()));
     let mut avi = MjpegAviWriter::create(&file_path, out_w, out_h, target_fps)?;
 
-    // Encode & write the initial frame immediately
-    let mut rgb_scratch = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
-    let mut jpeg_scratch = Vec::with_capacity(256 * 1024);
-    rgba_to_scaled_rgb(
-        &first_frame.rgba,
-        first_frame.width,
-        first_frame.height,
-        out_w,
-        out_h,
-        &mut rgb_scratch,
-    );
-    encode_rgb_to_jpeg(&rgb_scratch, out_w, out_h, jpeg_quality, &mut jpeg_scratch)?;
-    avi.write_frame(&jpeg_scratch)?;
+    let initial_annotations = pre_recording_annotations_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let rgb_scratch = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
+    let jpeg_scratch = Vec::with_capacity(256 * 1024);
 
     let region_bounds = resolve_default_region_bounds(&spec, indicator_bounds);
-    let show_indicator = show_border && indicator_bounds.is_some();
+    let show_indicator = show_border && region_bounds.is_some();
 
     let shared = Arc::new(RecordingShared {
         stop_flag: AtomicBool::new(false),
         paused_flag: AtomicBool::new(false),
-        frame_count: AtomicU32::new(1),
+        countdown_done: AtomicBool::new(false),
+        frame_count: AtomicU32::new(0),
         bytes_written: AtomicU64::new(avi.bytes_written),
         elapsed_ms: AtomicU64::new(0),
         width: out_w,
@@ -1760,21 +1827,47 @@ fn start_native_recording(
         region_bounds,
         show_border: show_indicator,
         masks: Mutex::new(initial_masks.clone()),
+        annotations: Mutex::new(initial_annotations.clone()),
         last_error: Mutex::new(None),
     });
 
-    // Show click-through dashed red recording border + any active privacy masks
+    // Show click-through cinema 3-second countdown + border + edge badge + masks/annotations
     if show_indicator {
-        sync_recording_indicator_from_shared(obox, &shared);
+        if let Some(b) = region_bounds {
+            let _ = obox.env.set_recording_indicator(json!({
+                "active": true,
+                "x": b.x,
+                "y": b.y,
+                "width": b.width,
+                "height": b.height,
+                "status": "countdown",
+                "countdown": 3,
+                "paused": false,
+                "masks": active_masks_to_overlay_json(&initial_masks),
+                "annotations": annotations_overlay_json(&initial_annotations)
+            }));
+        }
     }
 
     let worker_shared = Arc::clone(&shared);
     let handle = thread::spawn(move || {
         let frame_interval = Duration::from_micros(1_000_000 / target_fps.max(1) as u64);
         let mut active_elapsed_ms: u64 = 0;
-        let mut last_tick = Instant::now();
         let mut rgb_buf = rgb_scratch;
         let mut jpg_buf = jpeg_scratch;
+
+        // Wait 3.0s for the cinema film-leader countdown before capturing frame 0
+        let countdown_start = Instant::now();
+        while countdown_start.elapsed() < Duration::from_millis(3000) {
+            if worker_shared.stop_flag.load(Ordering::Relaxed) {
+                drop(avi);
+                return Ok((0, 0, 0));
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        worker_shared.countdown_done.store(true, Ordering::SeqCst);
+
+        let mut last_tick = Instant::now();
 
         while !worker_shared.stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
@@ -1800,6 +1893,14 @@ fn start_native_recording(
                         .unwrap_or_default();
                     if !live_masks.is_empty() {
                         apply_masks_to_frame(&mut frame, &live_masks);
+                    }
+                    let live_annotations = worker_shared
+                        .annotations
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    for layer in &live_annotations {
+                        composite_rgba_over(&mut frame, &layer.frame);
                     }
                     rgba_to_scaled_rgb(
                         &frame.rgba,
@@ -1838,6 +1939,11 @@ fn start_native_recording(
             }
         }
 
+        if worker_shared.frame_count.load(Ordering::Relaxed) == 0 {
+            drop(avi);
+            return Ok((0, 0, 0));
+        }
+
         let (frames, bytes) = avi.finalize(active_elapsed_ms.max(100))?;
         Ok((frames, bytes, active_elapsed_ms))
     });
@@ -1853,11 +1959,13 @@ fn start_native_recording(
         "ok": true,
         "recording": true,
         "paused": false,
+        "countingDown": true,
         "width": out_w,
         "height": out_h,
         "fps": target_fps,
-        "filePath": file_path.to_string_lossy().to_string(),
-        "masks": masks_to_json(&initial_masks)
+        "filePath": normalize_posix_path(&file_path.to_string_lossy()),
+        "masks": masks_to_json(&initial_masks),
+        "annotations": annotations_summary_json(&initial_annotations)
     }))
 }
 
@@ -1866,7 +1974,17 @@ fn stop_native_recording(obox: &OboxApi) -> Result<Value, String> {
 }
 
 fn stop_native_recording_internal(obox: &OboxApi, prompt_if_default: bool) -> Result<Value, String> {
-    let _ = obox.env.set_recording_indicator(json!({ "active": false }));
+    let _ = obox
+        .env
+        .set_recording_indicator(json!({ "active": false, "masks": [], "annotations": [] }));
+    // Always wipe all pre-recording masks and annotations when recording ends
+    if let Ok(mut pre_m) = pre_recording_masks_slot().lock() {
+        pre_m.clear();
+    }
+    if let Ok(mut pre_a) = pre_recording_annotations_slot().lock() {
+        pre_a.clear();
+    }
+
     let active = recording_slot()
         .lock()
         .ok()
@@ -1875,10 +1993,19 @@ fn stop_native_recording_internal(obox: &OboxApi, prompt_if_default: bool) -> Re
         return Ok(json!({
             "ok": false,
             "recording": false,
+            "masks": [],
+            "annotations": [],
             "error": "No active recording session"
         }));
     };
     rec.shared.stop_flag.store(true, Ordering::SeqCst);
+    if let Ok(mut m) = rec.shared.masks.lock() {
+        m.clear();
+    }
+    if let Ok(mut a) = rec.shared.annotations.lock() {
+        a.clear();
+    }
+
     let outcome = if let Some(handle) = rec.handle.take() {
         match handle.join() {
             Ok(Ok((frames, bytes, elapsed_ms))) => Ok((frames, bytes, elapsed_ms)),
@@ -1893,16 +2020,34 @@ fn stop_native_recording_internal(obox: &OboxApi, prompt_if_default: bool) -> Re
         ))
     };
     let (frame_count, file_size_bytes, duration_ms) = outcome?;
-    let internal_path = rec.shared.file_path.to_string_lossy().to_string();
     let verified_size = fs::metadata(&rec.shared.file_path)
         .map(|m| m.len())
         .unwrap_or(file_size_bytes);
-    if verified_size <= AVI_HEADER_BYTES as u64 {
-        return Err("录屏文件未成功写入有效视频帧".to_string());
+    if frame_count == 0 || verified_size <= AVI_HEADER_BYTES as u64 {
+        let _ = fs::remove_file(&rec.shared.file_path);
+        return Ok(json!({
+            "ok": true,
+            "recording": false,
+            "discarded": true,
+            "saved": false,
+            "masks": [],
+            "annotations": []
+        }));
     }
 
-    let mut final_saved_path = internal_path.clone();
-    if prompt_if_default && !rec.shared.user_configured_dir {
+    let mut final_saved_path = normalize_posix_path(&rec.shared.file_path.to_string_lossy());
+    if !rec.shared.user_configured_dir {
+        if !prompt_if_default {
+            let _ = fs::remove_file(&rec.shared.file_path);
+            return Ok(json!({
+                "ok": true,
+                "recording": false,
+                "discarded": true,
+                "saved": false,
+                "masks": [],
+                "annotations": []
+            }));
+        }
         let default_name = rec
             .shared
             .file_path
@@ -1919,18 +2064,42 @@ fn stop_native_recording_internal(obox: &OboxApi, prompt_if_default: bool) -> Re
             }]),
         }));
         if let Some(dest) = picked {
-            if fs::copy(&rec.shared.file_path, &dest).is_ok() {
-                final_saved_path = dest;
+            let dest_norm = normalize_posix_path(&dest);
+            if !dest_norm.is_empty() && fs::copy(&rec.shared.file_path, &dest_norm).is_ok() {
+                let _ = fs::remove_file(&rec.shared.file_path);
+                final_saved_path = normalize_posix_path(&dest_norm);
+            } else {
+                let _ = fs::remove_file(&rec.shared.file_path);
+                return Ok(json!({
+                    "ok": true,
+                    "recording": false,
+                    "discarded": true,
+                    "saved": false,
+                    "masks": [],
+                    "annotations": []
+                }));
             }
+        } else {
+            // User did not pick a save location: discard recording and remove temp file
+            let _ = fs::remove_file(&rec.shared.file_path);
+            return Ok(json!({
+                "ok": true,
+                "recording": false,
+                "discarded": true,
+                "saved": false,
+                "masks": [],
+                "annotations": []
+            }));
         }
     }
 
+    let final_posix = normalize_posix_path(&final_saved_path);
     if prompt_if_default {
         let _ = obox.window.show_notification(&ShowNotificationOptions {
             title: Some("录屏已保存".to_string()),
             body: Some(format!(
                 "{}×{} · {}",
-                rec.shared.width, rec.shared.height, final_saved_path
+                rec.shared.width, rec.shared.height, final_posix
             )),
             tone: Some("success".to_string()),
             icon: Some("Video".to_string()),
@@ -1942,15 +2111,19 @@ fn stop_native_recording_internal(obox: &OboxApi, prompt_if_default: bool) -> Re
     Ok(json!({
         "ok": true,
         "recording": false,
-        "filePath": final_saved_path,
-        "savedPath": final_saved_path,
-        "internalPath": internal_path,
+        "discarded": false,
+        "saved": true,
+        "filePath": final_posix,
+        "savedPath": final_posix,
+        "internalPath": final_posix,
         "width": rec.shared.width,
         "height": rec.shared.height,
         "fps": rec.shared.fps,
         "frameCount": frame_count,
         "durationMs": duration_ms,
-        "fileSizeBytes": verified_size
+        "fileSizeBytes": verified_size,
+        "masks": [],
+        "annotations": []
     }))
 }
 
@@ -2002,6 +2175,54 @@ where
     updated
 }
 
+fn current_annotations_list() -> Vec<RecordingAnnotationLayer> {
+    if let Ok(guard) = recording_slot().lock() {
+        if let Some(rec) = guard.as_ref() {
+            if let Ok(a) = rec.shared.annotations.lock() {
+                return a.clone();
+            }
+        }
+    }
+    pre_recording_annotations_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn mutate_annotations<F>(obox: &OboxApi, f: F) -> Vec<RecordingAnnotationLayer>
+where
+    F: FnOnce(&mut Vec<RecordingAnnotationLayer>),
+{
+    let mut cb = Some(f);
+    let mut updated = Vec::new();
+    let mut applied_to_active = false;
+    if let Ok(guard) = recording_slot().lock() {
+        if let Some(rec) = guard.as_ref() {
+            if let Ok(mut annots) = rec.shared.annotations.lock() {
+                if let Some(func) = cb.take() {
+                    func(&mut annots);
+                }
+                updated = annots.clone();
+                applied_to_active = true;
+            }
+            if applied_to_active {
+                sync_recording_indicator_from_shared(obox, &rec.shared);
+            }
+        }
+    }
+    if let Ok(mut pre) = pre_recording_annotations_slot().lock() {
+        if applied_to_active {
+            *pre = updated.clone();
+        } else {
+            if let Some(func) = cb.take() {
+                func(&mut pre);
+            }
+            updated = pre.clone();
+        }
+    }
+    updated
+}
+
 fn recording_status_json() -> Value {
     let guard = match recording_slot().lock() {
         Ok(g) => g,
@@ -2009,7 +2230,8 @@ fn recording_status_json() -> Value {
             return json!({
                 "ok": true,
                 "recording": false,
-                "masks": masks_to_json(&current_masks_list())
+                "masks": masks_to_json(&current_masks_list()),
+                "annotations": annotations_summary_json(&current_annotations_list())
             });
         }
     };
@@ -2018,10 +2240,15 @@ fn recording_status_json() -> Value {
             .lock()
             .map(|g| masks_to_json(&g))
             .unwrap_or_default();
+        let pre_ann = pre_recording_annotations_slot()
+            .lock()
+            .map(|g| annotations_summary_json(&g))
+            .unwrap_or_default();
         return json!({
             "ok": true,
             "recording": false,
-            "masks": pre
+            "masks": pre,
+            "annotations": pre_ann
         });
     };
     let last_error = rec.shared.last_error.lock().ok().and_then(|g| g.clone());
@@ -2030,6 +2257,12 @@ fn recording_status_json() -> Value {
         .masks
         .lock()
         .map(|g| masks_to_json(&g))
+        .unwrap_or_default();
+    let annotations = rec
+        .shared
+        .annotations
+        .lock()
+        .map(|g| annotations_summary_json(&g))
         .unwrap_or_default();
     let region_json = rec.shared.region_bounds.map(|b| {
         json!({
@@ -2043,15 +2276,17 @@ fn recording_status_json() -> Value {
         "ok": true,
         "recording": true,
         "paused": rec.shared.paused_flag.load(Ordering::Relaxed),
+        "countingDown": !rec.shared.countdown_done.load(Ordering::Relaxed),
         "frameCount": rec.shared.frame_count.load(Ordering::Relaxed),
         "bytesWritten": rec.shared.bytes_written.load(Ordering::Relaxed),
         "durationMs": rec.shared.elapsed_ms.load(Ordering::Relaxed),
         "width": rec.shared.width,
         "height": rec.shared.height,
         "fps": rec.shared.fps,
-        "filePath": rec.shared.file_path.to_string_lossy().to_string(),
+        "filePath": normalize_posix_path(&rec.shared.file_path.to_string_lossy()),
         "regionBounds": region_json,
         "masks": masks,
+        "annotations": annotations,
         "error": last_error
     })
 }
@@ -2062,13 +2297,38 @@ fn recording_status_json() -> Value {
 
 #[cfg(target_os = "windows")]
 mod win_scroll {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
     #[link(name = "user32")]
     extern "system" {
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
         fn mouse_event(dw_flags: u32, dx: u32, dy: u32, dw_data: i32, dw_extra_info: usize);
     }
 
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const VK_ESCAPE: i32 = 0x1B;
+
+    pub fn get_cursor() -> Option<(i32, i32)> {
+        let mut pt = Point { x: 0, y: 0 };
+        let ok = unsafe { GetCursorPos(&mut pt as *mut Point) };
+        if ok != 0 { Some((pt.x, pt.y)) } else { None }
+    }
+
+    pub fn set_cursor(x: i32, y: i32) {
+        unsafe {
+            let _ = SetCursorPos(x, y);
+        }
+    }
+
+    pub fn is_escape_down() -> bool {
+        unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0 }
+    }
 
     pub fn wheel_down_at(x: i32, y: i32, ticks: i32) {
         unsafe {
@@ -2077,6 +2337,109 @@ mod win_scroll {
             mouse_event(MOUSEEVENTF_WHEEL, 0, 0, step, 0);
         }
     }
+}
+
+fn get_cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        return win_scroll::get_cursor();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("xdotool")
+            .args(["getmouselocation", "--shell"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut x = None;
+                let mut y = None;
+                for line in text.lines() {
+                    if let Some(v) = line.strip_prefix("X=") {
+                        x = v.trim().parse::<i32>().ok();
+                    } else if let Some(v) = line.strip_prefix("Y=") {
+                        y = v.trim().parse::<i32>().ok();
+                    }
+                }
+                if let (Some(px), Some(py)) = (x, y) {
+                    return Some((px, py));
+                }
+            }
+        }
+        return None;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn set_cursor_pos(x: i32, y: i32) {
+    #[cfg(target_os = "windows")]
+    {
+        win_scroll::set_cursor(x, y);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sx = x.to_string();
+        let sy = y.to_string();
+        let _ = std::process::Command::new("xdotool")
+            .args(["mousemove", "--sync", &sx, &sy])
+            .status();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (x, y);
+    }
+}
+
+fn is_escape_pressed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return win_scroll::is_escape_down();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn compute_outside_cursor_pos(spec: &CaptureSpec) -> (i32, i32) {
+    if let Ok(monitors) = Monitor::all() {
+        if !monitors.is_empty() {
+            let idx = pick_matching_monitor_index(&monitors, spec);
+            let mon = &monitors[idx];
+            let mx = mon.x().unwrap_or(0);
+            let my = mon.y().unwrap_or(0);
+            let mw = mon.width().unwrap_or(1920).max(1) as i32;
+            let mh = mon.height().unwrap_or(1080).max(1) as i32;
+            if let (Some(lb), Some(db)) = (spec.local_bounds, spec.display_bounds) {
+                let rx0 = mx + ((lb.x as f64 / db.width.max(1) as f64) * mw as f64).round() as i32;
+                let ry0 = my + ((lb.y as f64 / db.height.max(1) as f64) * mh as f64).round() as i32;
+                let rx1 = mx + (((lb.x as f64 + lb.width as f64) / db.width.max(1) as f64) * mw as f64).round() as i32;
+                let ry1 = my + (((lb.y as f64 + lb.height as f64) / db.height.max(1) as f64) * mh as f64).round() as i32;
+                let mid_y = ((ry0 + ry1) / 2).clamp(my + 8, my + mh - 8);
+                let mid_x = ((rx0 + rx1) / 2).clamp(mx + 8, mx + mw - 8);
+                if rx1 + 32 < mx + mw {
+                    return (rx1 + 32, mid_y);
+                }
+                if rx0 - 32 > mx {
+                    return (rx0 - 32, mid_y);
+                }
+                if ry1 + 32 < my + mh {
+                    return (mid_x, ry1 + 32);
+                }
+                if ry0 - 32 > my {
+                    return (mid_x, ry0 - 32);
+                }
+            }
+            return (mx + mw - 2, my + mh - 2);
+        }
+    }
+    if let Some(gb) = spec.global_bounds {
+        return ((gb.x - 40).max(0), (gb.y - 40).max(0));
+    }
+    (0, 0)
 }
 
 fn simulate_wheel_down(x: i32, y: i32, ticks: i32) {
@@ -2223,10 +2586,11 @@ fn start_auto_scroll_session(
 ) -> Result<Value, String> {
     let _ = stop_active_scroll_session(obox);
 
-    let first_frame = capture_spec_rgba(&spec)?;
-    let init_h = first_frame.height;
-    let init_w = first_frame.width;
+    let init_w = region_bounds.map(|b| b.width).unwrap_or(800);
+    let init_h = region_bounds.map(|b| b.height).unwrap_or(600);
     let (scroll_x, scroll_y) = compute_scroll_cursor_pos(&spec);
+    let (park_x, park_y) = compute_outside_cursor_pos(&spec);
+    let saved_cursor = get_cursor_pos();
     let interval = interval_ms.clamp(220, 2000);
     let ticks = step_ticks.clamp(40, 360);
     let max_ov = max_overlap_ratio.clamp(0.35, 0.90);
@@ -2238,16 +2602,20 @@ fn start_auto_scroll_session(
             "y": b.y,
             "width": b.width,
             "height": b.height,
+            "status": "scroll-countdown",
+            "countdown": 3,
             "paused": false,
-            "label": "滚动截屏中",
-            "masks": []
+            "borderColor": "#38bdf8",
+            "escHint": "按 Esc 退出",
+            "masks": [],
+            "annotations": []
         }));
     }
 
     let shared = Arc::new(ScrollShared {
         stop_flag: AtomicBool::new(false),
         running: AtomicBool::new(true),
-        frame_count: AtomicU32::new(1),
+        frame_count: AtomicU32::new(0),
         estimated_height: AtomicU32::new(init_h),
         stopped_reason: Mutex::new(String::new()),
         region_bounds,
@@ -2257,57 +2625,124 @@ fn start_auto_scroll_session(
 
     let worker_shared = Arc::clone(&shared);
     let handle = thread::spawn(move || {
+        // 1. Wait 3.0s for the cinema countdown while monitoring Esc & stop_flag
+        let countdown_start = Instant::now();
+        while countdown_start.elapsed() < Duration::from_millis(3000) {
+            if worker_shared.stop_flag.load(Ordering::Relaxed) || is_escape_pressed() {
+                worker_shared.stop_flag.store(true, Ordering::SeqCst);
+                if let Ok(mut g) = worker_shared.stopped_reason.lock() {
+                    *g = "esc_canceled".to_string();
+                }
+                if let Some((ox, oy)) = saved_cursor {
+                    set_cursor_pos(ox, oy);
+                }
+                worker_shared.running.store(false, Ordering::SeqCst);
+                return;
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+
+        // 2. Park cursor strictly OUTSIDE capture region before capturing Frame 0 (never capture cursor!)
+        set_cursor_pos(park_x, park_y);
+        thread::sleep(Duration::from_millis(45));
+
         let mut frames: Vec<RgbaFrame> = Vec::with_capacity(32);
+        let first_frame = match capture_spec_rgba(&spec) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Ok(mut g) = worker_shared.last_error.lock() {
+                    *g = Some(e);
+                }
+                if let Some((ox, oy)) = saved_cursor {
+                    set_cursor_pos(ox, oy);
+                }
+                worker_shared.running.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
         let mut est_h = first_frame.height;
         frames.push(first_frame);
+        worker_shared.frame_count.store(1, Ordering::Relaxed);
+        worker_shared.estimated_height.store(est_h, Ordering::Relaxed);
 
-        let mut consecutive_same: u32 = 0;
         let mut reason = "user".to_string();
 
-        // Give the target window a brief moment after overlay closes
-        thread::sleep(Duration::from_millis(180));
-
         while !worker_shared.stop_flag.load(Ordering::Relaxed) {
-            // Smooth two-pulse downward mouse wheel scroll for gentle scrolling
+            if is_escape_pressed() {
+                reason = "esc".to_string();
+                break;
+            }
+
+            // Smooth downward mouse wheel scroll inside region, then IMMEDIATELY park cursor outside region
             let half_ticks = (ticks / 2).max(30);
             simulate_wheel_down(scroll_x, scroll_y, half_ticks);
-            thread::sleep(Duration::from_millis(55));
-            if worker_shared.stop_flag.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+            if worker_shared.stop_flag.load(Ordering::Relaxed) || is_escape_pressed() {
+                reason = "esc".to_string();
                 break;
             }
             simulate_wheel_down(scroll_x, scroll_y, ticks - half_ticks);
+            set_cursor_pos(park_x, park_y);
 
-            // Sleep in small increments so clicking Stop responds immediately
+            // Wait interval in tiny slices so Esc exits immediately
             let mut waited = 0u64;
+            let mut hit_esc = false;
             while waited < interval {
                 if worker_shared.stop_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let step = (interval - waited).min(45);
+                if is_escape_pressed() {
+                    hit_esc = true;
+                    break;
+                }
+                let step = (interval - waited).min(35);
                 thread::sleep(Duration::from_millis(step));
                 waited += step;
+            }
+            if hit_esc {
+                reason = "esc".to_string();
+                break;
             }
             if worker_shared.stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+
+            // Ensure cursor stays outside before capture
+            set_cursor_pos(park_x, park_y);
+            thread::sleep(Duration::from_millis(20));
 
             match capture_spec_rgba(&spec) {
                 Ok(next_frame) => {
                     if let Some(prev) = frames.last() {
                         if frames_nearly_identical(prev, &next_frame) {
-                            consecutive_same += 1;
-                            if consecutive_same >= 2 {
-                                reason = "bottom".to_string();
+                            // Brief settle check (120ms) in case target app had smooth-scroll lag;
+                            // if still no pixel change, exit immediately!
+                            thread::sleep(Duration::from_millis(120));
+                            if worker_shared.stop_flag.load(Ordering::Relaxed) || is_escape_pressed() {
+                                reason = "esc".to_string();
                                 break;
                             }
-                            continue;
+                            match capture_spec_rgba(&spec) {
+                                Ok(recheck) if !frames_nearly_identical(prev, &recheck) => {
+                                    let ov = detect_vertical_overlap(prev, &recheck, max_ov);
+                                    let added = recheck.height.saturating_sub(ov);
+                                    est_h = est_h.saturating_add(added).min(MAX_STITCH_HEIGHT);
+                                    frames.push(recheck);
+                                }
+                                _ => {
+                                    reason = "no_change".to_string();
+                                    break;
+                                }
+                            }
+                        } else {
+                            let ov = detect_vertical_overlap(prev, &next_frame, max_ov);
+                            let added = next_frame.height.saturating_sub(ov);
+                            est_h = est_h.saturating_add(added).min(MAX_STITCH_HEIGHT);
+                            frames.push(next_frame);
                         }
-                        consecutive_same = 0;
-                        let ov = detect_vertical_overlap(prev, &next_frame, max_ov);
-                        let added = next_frame.height.saturating_sub(ov);
-                        est_h = est_h.saturating_add(added).min(MAX_STITCH_HEIGHT);
+                    } else {
+                        frames.push(next_frame);
                     }
-                    frames.push(next_frame);
                     worker_shared
                         .frame_count
                         .store(frames.len() as u32, Ordering::Relaxed);
@@ -2327,6 +2762,11 @@ fn start_auto_scroll_session(
                     break;
                 }
             }
+        }
+
+        // Restore original cursor position
+        if let Some((ox, oy)) = saved_cursor {
+            set_cursor_pos(ox, oy);
         }
 
         if let Ok(mut g) = worker_shared.stopped_reason.lock() {
@@ -2374,9 +2814,10 @@ fn start_auto_scroll_session(
     Ok(json!({
         "ok": true,
         "running": true,
+        "countingDown": true,
         "width": init_w,
         "height": init_h,
-        "frameCount": 1
+        "frameCount": 0
     }))
 }
 
@@ -2403,6 +2844,8 @@ fn scroll_status_json() -> Value {
         .lock()
         .map(|g| g.is_some())
         .unwrap_or(false);
+    let pending_finish = !running && has_result;
+    let canceled_during_countdown = !running && !has_result && reason == "esc_canceled";
     json!({
         "ok": true,
         "active": true,
@@ -2410,10 +2853,13 @@ fn scroll_status_json() -> Value {
         "frameCount": frame_count,
         "estimatedHeight": estimated_height,
         "stoppedReason": reason,
-        "hasResult": has_result
+        "hasResult": has_result,
+        "pendingFinish": pending_finish,
+        "canceledDuringCountdown": canceled_during_countdown
     })
 }
 
+#[allow(dead_code)]
 fn build_scroll_hud_html() -> String {
     r##"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -2744,6 +3190,8 @@ fn build_interactive_image_window_html(
         </label>
         <span class="ctl" id="ctlStepNext" style="display:none;">
           标号 <input type="text" id="inpStepVal" value="1" style="width:52px; text-align:center;" />
+          尺寸 <input type="range" id="rngStepSize" min="20" max="80" value="32" style="width:68px;" />
+          <span id="lblStepSize">32px</span>
           <button class="sbtn" id="btnStepReset">重置1</button>
         </span>
         <span class="ctl" id="ctlEraserSize" style="display:none;">
@@ -2813,6 +3261,7 @@ fn build_interactive_image_window_html(
       blurStrength: 14,
       eraserSize: 24,
       stepValue: '1',
+      stepSize: 32,
       annotations: [],
       redoStack: [],
       draft: null,
@@ -2843,13 +3292,9 @@ fn build_interactive_image_window_html(
     }
 
     function computeInitialZoom() {
-      var vw = Math.max(120, viewport.clientWidth - 8);
-      var vh = Math.max(120, viewport.clientHeight - 8);
-      if (IS_SCROLL_MASK) {
-        // In scroll mask mode, fit width to selected region so user scrolls up & down naturally
-        return Math.min(1, vw / Math.max(1, IMG_W));
-      }
-      // In Pin mode, auto-scale long scrolling images & oversized captures to fit screen cleanly
+      var vw = Math.max(120, viewport.clientWidth - 16);
+      var vh = Math.max(120, viewport.clientHeight - 16);
+      // Auto-scale stitched long image to fit viewport cleanly (user can zoom in/out anytime)
       return Math.min(1, vw / Math.max(1, IMG_W), vh / Math.max(1, IMG_H));
     }
 
@@ -3023,41 +3468,51 @@ fn build_interactive_image_window_html(
         c.fillStyle = ann.color;
         c.fillRect(Math.min(ann.x1, ann.x2), Math.min(ann.y1, ann.y2), Math.abs(ann.x2 - ann.x1), Math.abs(ann.y2 - ann.y1));
       } else if (ann.type === 'step') {
-        var lbl = ann.label || '1';
-        var radius = Math.max(14, ann.strokeWidth * 3 + 8);
-        var fz = Math.round(radius * 1.05);
-        c.font = '700 ' + fz + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif';
+        var lbl = String(ann.label || '1');
+        var diam = Math.max(20, Math.min(80, Number(ann.stepSize || (ann.strokeWidth * 6 + 16) || 32)));
+        var radius = diam / 2;
+        var fontFam = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+        var fz = Math.max(9, Math.round(radius * 1.12));
+        c.font = '700 ' + fz + 'px ' + fontFam;
         var tw = c.measureText(lbl).width;
-        var pillW = tw > radius * 1.32 ? Math.ceil(tw + radius * 1.15) : radius * 2;
-        if (pillW <= radius * 2 + 0.5) {
-          c.beginPath(); c.arc(ann.x1, ann.y1, radius, 0, Math.PI * 2); c.fill();
-          c.lineWidth = 2; c.strokeStyle = '#ffffff'; c.stroke();
-        } else {
-          drawRoundRect(c, ann.x1 - pillW / 2, ann.y1 - radius, pillW, radius * 2, radius);
-          c.fill(); c.lineWidth = 2; c.strokeStyle = '#ffffff'; c.stroke();
+        var maxInner = radius * 1.52;
+        if (tw > maxInner && tw > 0) {
+          fz = Math.max(8, Math.floor(fz * (maxInner / tw)));
+          c.font = '700 ' + fz + 'px ' + fontFam;
         }
+        c.beginPath(); c.arc(ann.x1, ann.y1, radius, 0, Math.PI * 2); c.fill();
+        c.lineWidth = Math.max(1.5, Math.min(3, radius * 0.11)); c.strokeStyle = '#ffffff'; c.stroke();
         c.fillStyle = '#ffffff';
-        c.textAlign = 'center'; c.textBaseline = 'middle';
-        c.fillText(lbl, ann.x1, ann.y1 + 0.5);
+        c.textAlign = 'center';
+        c.textBaseline = 'alphabetic';
+        var tm = c.measureText(lbl);
+        var asc = typeof tm.actualBoundingBoxAscent === 'number' && tm.actualBoundingBoxAscent > 0 ? tm.actualBoundingBoxAscent : fz * 0.72;
+        var desc = typeof tm.actualBoundingBoxDescent === 'number' && tm.actualBoundingBoxDescent >= 0 ? tm.actualBoundingBoxDescent : fz * 0.18;
+        c.fillText(lbl, ann.x1, ann.y1 + (asc - desc) / 2);
       } else if (ann.type === 'text') {
         var fsz = ann.fontSize || 22;
         var ff = ann.fontFamily || state.fontFamily;
         c.font = '600 ' + fsz + 'px ' + ff;
-        c.textBaseline = 'top';
+        c.textAlign = 'left';
+        c.textBaseline = 'alphabetic';
         var txt = ann.text || '';
+        var tm2 = c.measureText(txt || 'Hg');
+        var asc2 = typeof tm2.actualBoundingBoxAscent === 'number' && tm2.actualBoundingBoxAscent > 0 ? tm2.actualBoundingBoxAscent : fsz * 0.76;
+        var desc2 = typeof tm2.actualBoundingBoxDescent === 'number' && tm2.actualBoundingBoxDescent >= 0 ? tm2.actualBoundingBoxDescent : fsz * 0.2;
+        var textH = Math.max(fsz, asc2 + desc2);
+        var px = Math.max(5, Math.round(fsz * 0.28));
+        var py = Math.max(4, Math.round(fsz * 0.2));
+        var boxH = textH + py * 2;
         if (ann.textBgOpacity > 0 && ann.textBgColor && txt) {
-          var px = Math.max(5, Math.round(fsz * 0.28));
-          var py = Math.max(3, Math.round(fsz * 0.16));
-          var tw2 = c.measureText(txt).width;
           c.save();
           c.globalAlpha = ann.textBgOpacity;
           c.fillStyle = ann.textBgColor;
-          drawRoundRect(c, ann.x1 - px, ann.y1 - py, tw2 + px * 2, fsz * 1.2 + py * 2, 5);
+          drawRoundRect(c, ann.x1 - px, ann.y1 - boxH / 2, tm2.width + px * 2, boxH, 5);
           c.fill();
           c.restore();
         }
         c.fillStyle = ann.color;
-        c.fillText(txt, ann.x1, ann.y1);
+        c.fillText(txt, ann.x1, ann.y1 + (asc2 - desc2) / 2);
       }
       c.restore();
     }
@@ -3118,7 +3573,7 @@ fn build_interactive_image_window_html(
       var isEraser = t === 'eraser';
       var isStep = t === 'step';
 
-      document.getElementById('ctlStrokeWidth').style.display = (isText || isEraser || isBlur) ? 'none' : 'inline-flex';
+      document.getElementById('ctlStrokeWidth').style.display = (isText || isEraser || isBlur || isStep) ? 'none' : 'inline-flex';
       document.getElementById('ctlMainColor').style.display = (isBlur || isEraser) ? 'none' : 'inline-flex';
       document.getElementById('lblMainColor').textContent = t === 'cover' ? '遮挡色' : isText ? '文字色' : '颜色';
       var mainCol = t === 'cover' ? state.coverColor : state.color;
@@ -3157,10 +3612,11 @@ fn build_interactive_image_window_html(
         var a = state.annotations[i];
         if (a.type === 'eraser') continue;
         if (a.type === 'step') {
-          if (Math.hypot(pt.x - a.x1, pt.y - a.y1) <= Math.max(20, a.strokeWidth * 3 + 12)) return a;
+          var sr = Math.max(10, (Number(a.stepSize || 32)) / 2) + 8;
+          if (Math.hypot(pt.x - a.x1, pt.y - a.y1) <= sr) return a;
         } else if (a.type === 'text') {
           var fsz = a.fontSize || 22;
-          if (pt.x >= a.x1 - 8 && pt.x <= a.x1 + Math.max(60, (a.text || '').length * fsz) && pt.y >= a.y1 - 8 && pt.y <= a.y1 + fsz * 1.4) return a;
+          if (pt.x >= a.x1 - 8 && pt.x <= a.x1 + Math.max(60, (a.text || '').length * fsz) && pt.y >= a.y1 - fsz * 0.85 && pt.y <= a.y1 + fsz * 0.85) return a;
         } else if (a.points && a.points.length) {
           for (var k = 0; k < a.points.length; k++) {
             if (Math.hypot(pt.x - a.points[k].x, pt.y - a.points[k].y) <= Math.max(12, a.strokeWidth + 6)) return a;
@@ -3188,7 +3644,8 @@ fn build_interactive_image_window_html(
       var inp = document.getElementById('inlineInput');
       pop.style.display = 'flex';
       pop.style.left = Math.max(8, Math.min(window.innerWidth - 280, Math.round(screenX))) + 'px';
-      pop.style.top = Math.max(8, Math.min(window.innerHeight - 48, Math.round(screenY))) + 'px';
+      pop.style.top = Math.max(24, Math.min(window.innerHeight - 28, Math.round(screenY))) + 'px';
+      pop.style.transform = 'translateY(-50%)';
       inp.value = initialVal || '';
       inp.placeholder = mode === 'edit-step' ? '输入标号或文字' : '输入标注文字，回车确认';
       inp.focus();
@@ -3324,6 +3781,10 @@ fn build_interactive_image_window_html(
     document.getElementById('inpStepVal').addEventListener('input', function(e) {
       state.stepValue = e.target.value;
     });
+    document.getElementById('rngStepSize').addEventListener('input', function(e) {
+      state.stepSize = Math.max(20, Math.min(80, Number(e.target.value) || 32));
+      document.getElementById('lblStepSize').textContent = state.stepSize + 'px';
+    });
     document.getElementById('btnStepReset').addEventListener('click', function() {
       state.stepValue = '1';
       document.getElementById('inpStepVal').value = '1';
@@ -3455,6 +3916,7 @@ fn build_interactive_image_window_html(
           type: 'step',
           color: state.color,
           strokeWidth: state.strokeWidth,
+          stepSize: state.stepSize,
           x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y,
           label: lbl
         });
@@ -4022,6 +4484,9 @@ fn build_pin_window_html(
         <span class="ctl" id="ctlStepNext" style="display:none;">
           <span>标号</span>
           <input type="text" id="inpStepVal" value="1" style="width:50px;text-align:center;" />
+          <span>尺寸</span>
+          <input type="range" id="rngStepSize" min="20" max="80" value="32" style="width:68px;" />
+          <span class="mono-val" id="lblStepSize">32px</span>
           <button class="mini-btn" id="btnStepReset">重置1</button>
         </span>
         <span class="ctl" id="ctlEraserSize" style="display:none;">
@@ -4104,6 +4569,7 @@ fn build_pin_window_html(
       blurStrength: 14,
       eraserSize: 24,
       stepValue: '1',
+      stepSize: 32,
       annotations: [],
       redoStack: [],
       draft: null,
@@ -4155,10 +4621,13 @@ fn build_pin_window_html(
       var tbH = 104;
       var gap = 8;
 
+      var canResizeWin = Boolean(window.electronAPI && typeof window.electronAPI.setWindowBounds === 'function');
       var spaceBelow = (wa.y + wa.height) - (geom.imgY + dispH);
       var spaceAbove = geom.imgY - wa.y;
       var place = 'bottom';
-      if (spaceBelow >= tbH + gap + 6) {
+      if (!canResizeWin) {
+        place = 'overlay';
+      } else if (spaceBelow >= tbH + gap + 6) {
         place = 'bottom';
       } else if (spaceAbove >= tbH + gap + 6) {
         place = 'top';
@@ -4437,37 +4906,53 @@ fn build_pin_window_html(
           c.stroke();
         }
       } else if (a.type === 'step') {
-        var r = a.radius || 16;
+        var diam = Math.max(20, Math.min(80, Number(a.stepSize || (a.radius ? a.radius * 2 : 32))));
+        var r = diam / 2;
         c.beginPath();
         c.arc(a.x, a.y, r, 0, Math.PI * 2);
         c.fillStyle = a.color;
         c.fill();
-        c.lineWidth = 2;
+        c.lineWidth = Math.max(1.5, Math.min(3, r * 0.11));
         c.strokeStyle = '#ffffff';
         c.stroke();
         c.fillStyle = '#ffffff';
         var txt = String(a.text || '1');
-        var fs = Math.max(11, Math.round(r * (txt.length > 2 ? 0.85 : 1.15)));
-        c.font = '700 ' + fs + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        var fontFam = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+        var fs = Math.max(9, Math.round(r * 1.12));
+        c.font = '700 ' + fs + 'px ' + fontFam;
+        var twStep = c.measureText(txt).width;
+        var maxInner = r * 1.52;
+        if (twStep > maxInner && twStep > 0) {
+          fs = Math.max(8, Math.floor(fs * (maxInner / twStep)));
+          c.font = '700 ' + fs + 'px ' + fontFam;
+        }
         c.textAlign = 'center';
-        c.textBaseline = 'middle';
-        c.fillText(txt, a.x, a.y + 0.5);
+        c.textBaseline = 'alphabetic';
+        var tmStep = c.measureText(txt);
+        var ascStep = typeof tmStep.actualBoundingBoxAscent === 'number' && tmStep.actualBoundingBoxAscent > 0 ? tmStep.actualBoundingBoxAscent : fs * 0.72;
+        var descStep = typeof tmStep.actualBoundingBoxDescent === 'number' && tmStep.actualBoundingBoxDescent >= 0 ? tmStep.actualBoundingBoxDescent : fs * 0.18;
+        c.fillText(txt, a.x, a.y + (ascStep - descStep) / 2);
       } else if (a.type === 'text') {
         var fsz = a.fontSize || 22;
         var ff = a.fontFamily || state.fontFamily;
         c.font = '600 ' + fsz + 'px ' + ff;
         c.textAlign = 'left';
-        c.textBaseline = 'top';
-        var tw = c.measureText(a.text || '').width;
-        var padX = Math.max(4, Math.round(fsz * 0.22));
-        var padY = Math.max(2, Math.round(fsz * 0.12));
-        if (a.textBgColor && a.textBgOpacity > 0) {
-          drawRoundRect(c, a.x - padX, a.y - padY, tw + padX * 2, fsz * 1.25 + padY * 2, 5);
+        c.textBaseline = 'alphabetic';
+        var txt2 = a.text || '';
+        var tmTxt = c.measureText(txt2 || 'Hg');
+        var ascTxt = typeof tmTxt.actualBoundingBoxAscent === 'number' && tmTxt.actualBoundingBoxAscent > 0 ? tmTxt.actualBoundingBoxAscent : fsz * 0.76;
+        var descTxt = typeof tmTxt.actualBoundingBoxDescent === 'number' && tmTxt.actualBoundingBoxDescent >= 0 ? tmTxt.actualBoundingBoxDescent : fsz * 0.2;
+        var textH = Math.max(fsz, ascTxt + descTxt);
+        var padX = Math.max(5, Math.round(fsz * 0.26));
+        var padY = Math.max(4, Math.round(fsz * 0.2));
+        var boxH = textH + padY * 2;
+        if (a.textBgColor && a.textBgOpacity > 0 && txt2) {
+          drawRoundRect(c, a.x - padX, a.y - boxH / 2, tmTxt.width + padX * 2, boxH, 5);
           c.fillStyle = hexToRgba(a.textBgColor, a.textBgOpacity);
           c.fill();
         }
         c.fillStyle = a.color;
-        c.fillText(a.text || '', a.x, a.y);
+        c.fillText(txt2, a.x, a.y + (ascTxt - descTxt) / 2);
       }
       c.restore();
     }
@@ -4480,15 +4965,17 @@ fn build_pin_window_html(
         return { x: Math.min(a.x, a.x2), y: Math.min(a.y, a.y2), w: Math.abs(a.x2 - a.x), h: Math.abs(a.y2 - a.y) };
       }
       if (a.type === 'step') {
-        var r = a.radius || 16;
+        var r = Math.max(10, Number(a.stepSize || (a.radius ? a.radius * 2 : 32)) / 2);
         return { x: a.x - r, y: a.y - r, w: r * 2, h: r * 2 };
       }
       if (a.type === 'text') {
+        var fszB = a.fontSize || 22;
         ctx.save();
-        ctx.font = '600 ' + (a.fontSize || 22) + 'px ' + (a.fontFamily || state.fontFamily);
+        ctx.font = '600 ' + fszB + 'px ' + (a.fontFamily || state.fontFamily);
         var w = Math.max(24, ctx.measureText(a.text || '').width);
         ctx.restore();
-        return { x: a.x, y: a.y, w: w, h: (a.fontSize || 22) * 1.3 };
+        var bh = fszB * 1.4;
+        return { x: a.x, y: a.y - bh / 2, w: w, h: bh };
       }
       var pts = a.points || [];
       if (!pts.length) return { x: 0, y: 0, w: 0, h: 0 };
@@ -4582,7 +5069,7 @@ fn build_pin_window_html(
       if (!showStyle) return;
       var isShape = (t === 'rect' || t === 'roundRect' || t === 'ellipse');
       var isBlur = (t === 'blur' || t === 'mosaic');
-      document.getElementById('ctlStrokeWidth').style.display = (t === 'text' || t === 'eraser' || isBlur || t === 'cover') ? 'none' : 'inline-flex';
+      document.getElementById('ctlStrokeWidth').style.display = (t === 'text' || t === 'eraser' || isBlur || t === 'cover' || t === 'step') ? 'none' : 'inline-flex';
       document.getElementById('ctlMainColor').style.display = (isBlur || t === 'eraser') ? 'none' : 'inline-flex';
       document.getElementById('lblMainColor').textContent = t === 'cover' ? '遮挡色' : (t === 'text' ? '文字色' : '颜色');
       var col = t === 'cover' ? state.coverColor : state.color;
@@ -4634,7 +5121,8 @@ fn build_pin_window_html(
       var sx = r.width / Math.max(1, IMG_W);
       var sy = r.height / Math.max(1, IMG_H);
       pop.style.left = Math.max(6, Math.min(window.innerWidth - 260, Math.round(r.left + imgX * sx))) + 'px';
-      pop.style.top = Math.max(6, Math.min(window.innerHeight - 46, Math.round(r.top + imgY * sy - 16))) + 'px';
+      pop.style.top = Math.max(24, Math.min(window.innerHeight - 24, Math.round(r.top + imgY * sy))) + 'px';
+      pop.style.transform = 'translateY(-50%)';
       inp.value = initVal || '';
       inp.style.fontFamily = mode === 'edit-step' ? 'sans-serif' : state.fontFamily;
       inp.style.fontSize = mode === 'edit-step' ? '14px' : Math.max(13, Math.min(24, Math.round(state.fontSize * 0.72))) + 'px';
@@ -4809,6 +5297,10 @@ fn build_pin_window_html(
       state.stepValue = e.target.value || '1';
       document.getElementById('stepIconLbl').textContent = state.stepValue.length <= 2 ? state.stepValue : '#';
     });
+    document.getElementById('rngStepSize').addEventListener('input', function(e) {
+      state.stepSize = Math.max(20, Math.min(80, parseInt(e.target.value, 10) || 32));
+      document.getElementById('lblStepSize').textContent = state.stepSize + 'px';
+    });
     document.getElementById('btnStepReset').addEventListener('click', function() {
       state.stepValue = '1';
       document.getElementById('inpStepVal').value = '1';
@@ -4921,6 +5413,13 @@ fn build_pin_window_html(
       if (state.inlineState) commitInline();
 
       if (!state.tool) {
+        if (!geom.initialized) {
+          geom.winX = typeof window.screenX === 'number' ? window.screenX : geom.winX;
+          geom.winY = typeof window.screenY === 'number' ? window.screenY : geom.winY;
+          geom.imgX = geom.winX + geom.imgOffX;
+          geom.imgY = geom.winY + geom.imgOffY;
+          geom.initialized = true;
+        }
         state.winDrag = {
           startScreenX: e.screenX,
           startScreenY: e.screenY,
@@ -4953,7 +5452,8 @@ fn build_pin_window_html(
         state.annotations.push({
           id: 'a-' + Date.now(), type: 'step', x: pt.x, y: pt.y,
           text: state.stepValue || '1', color: state.color,
-          radius: Math.max(14, state.strokeWidth * 3 + 6)
+          stepSize: state.stepSize,
+          radius: state.stepSize / 2
         });
         state.stepValue = nextStepVal(state.stepValue);
         document.getElementById('inpStepVal').value = state.stepValue;
@@ -5213,12 +5713,30 @@ fn open_scroll_annotate_window(
     img_h: u32,
     region_bounds: Option<RectI32>,
 ) {
-    let win_w = region_bounds
-        .map(|b| b.width.clamp(580, 1280))
-        .unwrap_or_else(|| img_w.clamp(580, 1200));
-    let win_h = region_bounds
-        .map(|b| (b.height + 98).clamp(380, 860))
-        .unwrap_or(760);
+    let (mon_x, mon_y, mon_w, mon_h) = Monitor::all()
+        .ok()
+        .and_then(|ms| ms.into_iter().next())
+        .map(|m| {
+            (
+                m.x().unwrap_or(0),
+                m.y().unwrap_or(0),
+                m.width().unwrap_or(1440).max(800),
+                m.height().unwrap_or(900).max(600),
+            )
+        })
+        .unwrap_or((0, 0, 1440, 900));
+    let max_w = ((mon_w as f64) * 0.82).round() as u32;
+    let max_h = ((mon_h as f64) * 0.84).round() as u32;
+    let desired_w = region_bounds
+        .map(|b| b.width.max(img_w.min(960)))
+        .unwrap_or(img_w)
+        .saturating_add(48);
+    let desired_h = img_h.saturating_add(112);
+    let win_w = desired_w.clamp(680, max_w.max(680));
+    let win_h = desired_h.clamp(460, max_h.max(460));
+    let cx = mon_x + ((mon_w.saturating_sub(win_w)) / 2) as i32;
+    let cy = mon_y + ((mon_h.saturating_sub(win_h)) / 2) as i32;
+
     let html = build_interactive_image_window_html(data_url, img_w, img_h, true);
     let _ = obox.window.open_window(&OpenNewWindowOptions {
         id: Some(format!("screenshots-scroll-annot-{}", now_ms())),
@@ -5227,8 +5745,8 @@ fn open_scroll_annotate_window(
         target: Some("floating".to_string()),
         width: Some(win_w),
         height: Some(win_h),
-        x: region_bounds.map(|b| b.x.max(10)),
-        y: region_bounds.map(|b| (b.y - 36).max(10)),
+        x: Some(cx),
+        y: Some(cy),
         resizable: Some(true),
         always_on_top: Some(true),
         frame: Some(false),
@@ -5338,30 +5856,6 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             step_ticks,
             max_ov,
         )?;
-        let hud_x = region_bounds.map(|b| b.x.max(12));
-        let hud_y = region_bounds.map(|b| {
-            let below = b.y + b.height as i32 + 10;
-            if below > 760 { (b.y - 64).max(12) } else { below }
-        });
-        let _ = obox.window.open_window(&OpenNewWindowOptions {
-            id: Some("screenshots-scroll-hud".to_string()),
-            title: "滚动截屏控制".to_string(),
-            icon: Some("ScrollText".to_string()),
-            target: Some("floating".to_string()),
-            width: Some(360),
-            height: Some(54),
-            min_width: Some(260),
-            min_height: Some(48),
-            x: hud_x,
-            y: hud_y,
-            resizable: Some(false),
-            always_on_top: Some(true),
-            frame: Some(false),
-            transparent: Some(true),
-            has_shadow: Some(false),
-            html: Some(build_scroll_hud_html()),
-            ..Default::default()
-        });
         return Ok(started);
     }
 
@@ -5482,10 +5976,11 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
                 if cfg.get("autoCopyOnSave").and_then(Value::as_bool).unwrap_or(false) {
                     let _ = obox.env.clipboard.write_image(&data_url);
                 }
+                let save_path_posix = normalize_posix_path(&save_path);
                 if show_notif {
                     let _ = obox.window.show_notification(&ShowNotificationOptions {
                         title: Some("截图已保存".to_string()),
-                        body: Some(save_path.clone()),
+                        body: Some(save_path_posix.clone()),
                         tone: Some("success".to_string()),
                         icon: Some("Download".to_string()),
                         duration_ms: Some(3000),
@@ -5495,7 +5990,7 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
                 Ok(json!({
                     "ok": true,
                     "action": "save",
-                    "filePath": save_path,
+                    "filePath": save_path_posix,
                     "width": frame.width,
                     "height": frame.height
                 }))
@@ -6157,6 +6652,153 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
         let obox_c = obox.clone();
         let d = obox
             .commands
+            .register_command("screenshots.addRecordingAnnotation", move |_| {
+                let region_opt = recording_slot()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|r| r.shared.region_bounds))
+                    .or_else(|| {
+                        Monitor::all().ok().and_then(|ms| {
+                            ms.into_iter().next().map(|m| RectI32 {
+                                x: m.x().unwrap_or(0),
+                                y: m.y().unwrap_or(0),
+                                width: m.width().unwrap_or(1280).max(1),
+                                height: m.height().unwrap_or(720).max(1),
+                            })
+                        })
+                    });
+                let Some(b) = region_opt else {
+                    return Ok(json!({ "ok": false, "error": "请先开始录屏后再添加标注" }));
+                };
+                let sel = obox_c
+                    .env
+                    .select_screen_region(Some(json!({
+                        "mode": "rec-annotate",
+                        "maskOpacity": 0.12,
+                        "initialBounds": {
+                            "x": b.x,
+                            "y": b.y,
+                            "width": b.width,
+                            "height": b.height
+                        }
+                    })))
+                    .map_err(|e| format!("打开录屏标注蒙版失败: {e}"))?;
+                if sel.get("canceled").and_then(Value::as_bool).unwrap_or(false)
+                    || !sel.get("ok").and_then(Value::as_bool).unwrap_or(false)
+                {
+                    return Ok(json!({ "ok": false, "canceled": true }));
+                }
+                let mut added_any = false;
+                if let Some(arr) = sel.get("effectRegions").and_then(Value::as_array) {
+                    if !arr.is_empty() {
+                        let new_masks: Vec<MaskRegion> = arr
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, item)| {
+                                let x = item.get("x").and_then(Value::as_f64)?.clamp(0.0, 1.0);
+                                let y = item.get("y").and_then(Value::as_f64)?.clamp(0.0, 1.0);
+                                let w = item.get("width").and_then(Value::as_f64)?.clamp(0.005, 1.0);
+                                let h = item.get("height").and_then(Value::as_f64)?.clamp(0.005, 1.0);
+                                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("blur").to_string();
+                                let strength = item.get("strength").and_then(Value::as_u64).unwrap_or(14) as u32;
+                                let color = item.get("color").and_then(Value::as_str).unwrap_or("#0f172a").to_string();
+                                Some(MaskRegion {
+                                    id: format!("mask-ann-{}-{}", now_ms(), idx),
+                                    kind,
+                                    x,
+                                    y,
+                                    width: w,
+                                    height: h,
+                                    strength,
+                                    color,
+                                    enabled: true,
+                                })
+                            })
+                            .collect();
+                        if !new_masks.is_empty() {
+                            added_any = true;
+                            let _ = mutate_masks(&obox_c, |list| {
+                                list.extend(new_masks);
+                            });
+                        }
+                    }
+                }
+                if let Some(overlay_url) = sel
+                    .get("annotationOverlayDataUrl")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(overlay_frame) = decode_png_data_url(overlay_url) {
+                        added_any = true;
+                        let layer = RecordingAnnotationLayer {
+                            id: format!("rec-ann-{}", now_ms()),
+                            label: format!("录屏标注 {}×{}", overlay_frame.width, overlay_frame.height),
+                            frame: overlay_frame,
+                            data_url: overlay_url.to_string(),
+                        };
+                        let _ = mutate_annotations(&obox_c, |list| {
+                            list.push(layer);
+                        });
+                    }
+                }
+                Ok(json!({
+                    "ok": added_any,
+                    "annotations": annotations_summary_json(&current_annotations_list()),
+                    "masks": masks_to_json(&current_masks_list())
+                }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let d = obox
+            .commands
+            .register_command("screenshots.listRecordingAnnotations", move |_| {
+                Ok(json!({
+                    "ok": true,
+                    "annotations": annotations_summary_json(&current_annotations_list())
+                }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.removeRecordingAnnotation", move |args| {
+                let id = args
+                    .first()
+                    .and_then(|v| v.get("id").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let updated = mutate_annotations(&obox_c, |list| {
+                    list.retain(|item| item.id != id);
+                });
+                Ok(json!({
+                    "ok": true,
+                    "annotations": annotations_summary_json(&updated)
+                }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.clearRecordingAnnotations", move |_| {
+                let updated = mutate_annotations(&obox_c, |list| {
+                    list.clear();
+                });
+                Ok(json!({
+                    "ok": true,
+                    "annotations": annotations_summary_json(&updated)
+                }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
             .register_command("screenshots.stopRecording", move |_| {
                 stop_native_recording(&obox_c)
             });
@@ -6199,9 +6841,10 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     }]),
                 }));
                 if let Some(dest) = picked {
-                    fs::copy(&source_path, &dest)
+                    let dest_posix = normalize_posix_path(&dest);
+                    fs::copy(&source_path, &dest_posix)
                         .map_err(|e| format!("Failed to export video: {e}"))?;
-                    Ok(json!({ "ok": true, "filePath": dest }))
+                    Ok(json!({ "ok": true, "filePath": normalize_posix_path(&dest_posix) }))
                 } else {
                     Ok(json!({ "ok": false, "canceled": true }))
                 }
@@ -6517,7 +7160,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     filters: None,
                 }));
                 if let Some(dir) = picked.and_then(|v| v.into_iter().next()) {
-                    Ok(json!({ "ok": true, "path": dir }))
+                    Ok(json!({ "ok": true, "path": normalize_posix_path(&dir) }))
                 } else {
                     Ok(json!({ "ok": false, "canceled": true }))
                 }
@@ -6690,9 +7333,10 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     }]),
                 }));
                 if let Some(save_path) = picked {
-                    fs::write(&save_path, &png_bytes)
+                    let save_posix = normalize_posix_path(&save_path);
+                    fs::write(&save_posix, &png_bytes)
                         .map_err(|e| format!("Failed to save image: {e}"))?;
-                    Ok(json!({ "ok": true, "filePath": save_path }))
+                    Ok(json!({ "ok": true, "filePath": normalize_posix_path(&save_posix) }))
                 } else {
                     Ok(json!({ "ok": false, "canceled": true }))
                 }
