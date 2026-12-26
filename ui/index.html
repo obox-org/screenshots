@@ -764,10 +764,10 @@
               <div class="field">
                 <label for="recResolution">输出清晰度 / 分辨率</label>
                 <select id="recResolution">
-                  <option value="720p">720p 高清 (1280×720)</option>
-                  <option value="1080p" selected>1080p 全高清 (1920×1080)</option>
+                  <option value="source" selected>原画 (原生分辨率)</option>
                   <option value="1440p">2K 超清 (2560×1440)</option>
-                  <option value="source">原画 (保持选区像素)</option>
+                  <option value="1080p">1080p 全高清 (1920×1080)</option>
+                  <option value="720p">720p 高清 (1280×720)</option>
                 </select>
               </div>
               <div class="field">
@@ -2704,6 +2704,11 @@
             updateRecControlsUi(false, false);
             renderRecordingMasksList([]);
             renderRecordingAnnotationsList([]);
+            return;
+          }
+          if (st.escRequested) {
+            stopRecordingPoller();
+            await stopScreenRecording();
             return;
           }
           updateRecControlsUi(true, Boolean(st.paused));

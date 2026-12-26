@@ -155,7 +155,7 @@ fn default_config() -> Value {
         "scrollIntervalMs": 1800,
         "scrollAutoIntervalMs": 360,
         "scrollStepTicks": 120,
-        "scrollMaxOverlap": 0.72,
+        "scrollMaxOverlap": 0.96,
         "ocrTargetLang": "简体中文",
         "ocrCustomPrompt": "",
         "ocrAutoCopy": false,
@@ -1218,83 +1218,361 @@ fn apply_masks_to_frame(frame: &mut RgbaFrame, masks: &[MaskRegion]) {
     }
 }
 
-fn detect_vertical_overlap(top: &RgbaFrame, bottom: &RgbaFrame, max_overlap_ratio: f64) -> u32 {
+#[derive(Clone, Copy, Debug)]
+struct OverlapMatch {
+    overlap: u32,
+    sticky_top: u32,
+    sticky_bot: u32,
+    duplicate_frame: bool,
+}
+
+fn row_mad_and_texture(
+    a: &RgbaFrame,
+    ya: usize,
+    b: &RgbaFrame,
+    yb: usize,
+    start_x: usize,
+    end_x: usize,
+    step_x: usize,
+) -> (f64, f64, f64) {
+    let a_stride = a.width as usize * 4;
+    let b_stride = b.width as usize * 4;
+    let ra = ya * a_stride;
+    let rb = yb * b_stride;
+    let mut sum_diff: u64 = 0;
+    let mut exact_px: u64 = 0;
+    let mut px_count: u64 = 0;
+    let mut grad_sum: u64 = 0;
+    let mut prev_luma: i32 = -1;
+    let mut x = start_x;
+    while x < end_x {
+        let ia = ra + x * 4;
+        let ib = rb + x * 4;
+        if ia + 2 < a.rgba.len() && ib + 2 < b.rgba.len() {
+            let dr = a.rgba[ia].abs_diff(b.rgba[ib]) as u64;
+            let dg = a.rgba[ia + 1].abs_diff(b.rgba[ib + 1]) as u64;
+            let db = a.rgba[ia + 2].abs_diff(b.rgba[ib + 2]) as u64;
+            sum_diff += dr + dg + db;
+            if dr <= 4 && dg <= 4 && db <= 4 {
+                exact_px += 1;
+            }
+            let luma = (a.rgba[ia] as i32 * 3 + a.rgba[ia + 1] as i32 * 6 + a.rgba[ia + 2] as i32) / 10;
+            if prev_luma >= 0 {
+                grad_sum += (luma - prev_luma).unsigned_abs() as u64;
+            }
+            prev_luma = luma;
+            px_count += 1;
+        }
+        x += step_x;
+    }
+    if px_count == 0 {
+        return (255.0, 0.0, 0.0);
+    }
+    let mad = sum_diff as f64 / (px_count as f64 * 3.0);
+    let exact_ratio = exact_px as f64 / px_count as f64;
+    let avg_grad = grad_sum as f64 / px_count as f64;
+    (mad, exact_ratio, avg_grad)
+}
+
+fn row_horizontal_gradient(frame: &RgbaFrame, y: usize, start_x: usize, end_x: usize, step_x: usize) -> f64 {
+    let stride = frame.width as usize * 4;
+    let row = y * stride;
+    let mut grad_sum: u64 = 0;
+    let mut count: u64 = 0;
+    let mut prev_luma: i32 = -1;
+    let mut x = start_x;
+    while x < end_x {
+        let off = row + x * 4;
+        if off + 2 < frame.rgba.len() {
+            let luma = (frame.rgba[off] as i32 * 3 + frame.rgba[off + 1] as i32 * 6 + frame.rgba[off + 2] as i32) / 10;
+            if prev_luma >= 0 {
+                grad_sum += (luma - prev_luma).unsigned_abs() as u64;
+                count += 1;
+            }
+            prev_luma = luma;
+        }
+        x += step_x;
+    }
+    if count == 0 { 0.0 } else { grad_sum as f64 / count as f64 }
+}
+
+/// Pixel-accurate vertical overlap detection for scrolling screenshots.
+/// - Excludes moving right-edge scrollbar pixels
+/// - Detects fixed sticky headers / footers that remain stationary while content scrolls
+/// - Searches up to 97% overlap at 1-pixel vertical granularity (never truncated at 72%)
+/// - Verifies top candidates with dense pixel-by-pixel MAD, exact-pixel ratio, and edge/text accuracy
+fn detect_vertical_overlap_detailed(
+    top: &RgbaFrame,
+    bottom: &RgbaFrame,
+    max_overlap_ratio: f64,
+) -> OverlapMatch {
     let w = top.width.min(bottom.width) as usize;
-    let min_h = top.height.min(bottom.height) as usize;
+    let h_top = top.height as usize;
+    let h_bot = bottom.height as usize;
+    let min_h = h_top.min(h_bot);
     if w < 8 || min_h < 24 {
-        return 0;
+        return OverlapMatch {
+            overlap: 0,
+            sticky_top: 0,
+            sticky_bot: 0,
+            duplicate_frame: false,
+        };
     }
 
-    let min_ov = 12usize.min(min_h / 2);
-    let max_ov = ((min_h as f64 * max_overlap_ratio.clamp(0.2, 0.9)) as usize)
-        .max(min_ov)
-        .min(min_h.saturating_sub(4));
+    if frames_nearly_identical(top, bottom) {
+        return OverlapMatch {
+            overlap: min_h as u32,
+            sticky_top: 0,
+            sticky_bot: 0,
+            duplicate_frame: true,
+        };
+    }
 
-    let margin_x = (w / 10).min(24);
-    let start_x = margin_x;
-    let end_x = w.saturating_sub(margin_x).max(start_x + 1);
-    let step_x = ((end_x - start_x) / 48).max(1);
+    // Exclude narrow left border and right-edge scrollbar (up to 24px) when measuring pixel similarity
+    let left_margin = if w > 120 { 6 } else { 2 };
+    let right_margin = if w > 120 { 24 } else { (w / 10).max(2) };
+    let start_x = left_margin;
+    let end_x = w.saturating_sub(right_margin).max(start_x + 4);
+    let coarse_step_x = ((end_x - start_x) / 48).max(1);
+    let dense_step_x = if (end_x - start_x) <= 640 { 1 } else { 2 };
+
+    // 1. Detect fixed sticky header and fixed sticky footer rows that did not move between frames
+    let max_sticky = (min_h / 3).min(240);
+    let mut raw_sticky_top = 0usize;
+    let mut last_textured_top = 0usize;
+    while raw_sticky_top < max_sticky {
+        let (mad, exact, grad) =
+            row_mad_and_texture(top, raw_sticky_top, bottom, raw_sticky_top, start_x, end_x, coarse_step_x);
+        if mad <= 1.8 && exact >= 0.96 {
+            raw_sticky_top += 1;
+            if grad >= 1.5 {
+                last_textured_top = raw_sticky_top;
+            }
+        } else {
+            break;
+        }
+    }
+    // Only treat leading static rows as a sticky header if they contain real textured UI (not just blank margin)
+    let sticky_top = if last_textured_top >= 8 { last_textured_top } else { 0 };
+
+    let mut raw_sticky_bot = 0usize;
+    let mut last_textured_bot = 0usize;
+    let max_sticky_bot = max_sticky.min(min_h.saturating_sub(sticky_top + 28));
+    while raw_sticky_bot < max_sticky_bot {
+        let ya = h_top - 1 - raw_sticky_bot;
+        let yb = h_bot - 1 - raw_sticky_bot;
+        let (mad, exact, grad) =
+            row_mad_and_texture(top, ya, bottom, yb, start_x, end_x, coarse_step_x);
+        if mad <= 1.8 && exact >= 0.96 {
+            raw_sticky_bot += 1;
+            if grad >= 1.5 {
+                last_textured_bot = raw_sticky_bot;
+            }
+        } else {
+            break;
+        }
+    }
+    let sticky_bot = if last_textured_bot >= 8 { last_textured_bot } else { 0 };
+
+    let scroll_h_top = h_top.saturating_sub(sticky_top + sticky_bot);
+    let scroll_h_bot = h_bot.saturating_sub(sticky_top + sticky_bot);
+    let min_scroll_h = scroll_h_top.min(scroll_h_bot);
+    if min_scroll_h < 20 {
+        return OverlapMatch {
+            overlap: 0,
+            sticky_top: 0,
+            sticky_bot: 0,
+            duplicate_frame: false,
+        };
+    }
+
+    // Precompute per-row horizontal texture in top scrollable region to pick informative anchor rows
+    let mut top_row_grad = vec![0.0f64; scroll_h_top];
+    for i in 0..scroll_h_top {
+        top_row_grad[i] = row_horizontal_gradient(top, sticky_top + i, start_x, end_x, coarse_step_x);
+    }
+
+    let min_ov = 12usize.min(min_scroll_h / 2);
+    // Always search up to at least 96% overlap so slow/small mouse-wheel steps are matched to the exact pixel
+    let effective_max_ratio = max_overlap_ratio.max(0.96).clamp(0.5, 0.985);
+    let max_ov = ((min_scroll_h as f64 * effective_max_ratio) as usize)
+        .max(min_ov)
+        .min(min_scroll_h.saturating_sub(2));
+
     let top_stride = top.width as usize * 4;
     let bot_stride = bottom.width as usize * 4;
 
-    let evaluate_overlap = |ov: usize| -> f64 {
-        let step_y = (ov / 28).max(1);
+    // 2. Fast 1px-step coarse scan across the full [min_ov ..= max_ov] range
+    let coarse_eval = |ov: usize| -> (f64, f64) {
+        let top_base = sticky_top + scroll_h_top - ov;
+        let bot_base = sticky_top;
+        let sample_rows = 14usize.min(ov);
         let mut total_diff: u64 = 0;
         let mut samples: u64 = 0;
-        let top_start_y = top.height as usize - ov;
-        let mut dy = 0usize;
-        while dy < ov {
-            let row_a = (top_start_y + dy) * top_stride;
-            let row_b = dy * bot_stride;
+        let mut textured_rows = 0usize;
+        for r in 0..sample_rows {
+            // Evenly spaced rows inside the candidate overlap band
+            let mut dy = if sample_rows <= 1 {
+                0
+            } else {
+                (r * (ov - 1)) / (sample_rows - 1)
+            };
+            // If this row is completely flat, nudge slightly to a nearby textured row if available
+            let grad_idx = (scroll_h_top - ov) + dy;
+            if top_row_grad[grad_idx] < 1.2 {
+                for off in [1usize, 2, 3, 4] {
+                    if dy + off < ov && top_row_grad[grad_idx + off] >= 1.5 {
+                        dy += off;
+                        break;
+                    }
+                    if dy >= off && top_row_grad[grad_idx - off] >= 1.5 {
+                        dy -= off;
+                        break;
+                    }
+                }
+            }
+            if top_row_grad[(scroll_h_top - ov) + dy] >= 1.2 {
+                textured_rows += 1;
+            }
+            let ra = (top_base + dy) * top_stride;
+            let rb = (bot_base + dy) * bot_stride;
             let mut x = start_x;
             while x < end_x {
-                let ia = row_a + x * 4;
-                let ib = row_b + x * 4;
-                let dr = top.rgba[ia].abs_diff(bottom.rgba[ib]) as u64;
-                let dg = top.rgba[ia + 1].abs_diff(bottom.rgba[ib + 1]) as u64;
-                let db = top.rgba[ia + 2].abs_diff(bottom.rgba[ib + 2]) as u64;
-                total_diff += dr + dg + db;
+                let ia = ra + x * 4;
+                let ib = rb + x * 4;
+                total_diff += top.rgba[ia].abs_diff(bottom.rgba[ib]) as u64
+                    + top.rgba[ia + 1].abs_diff(bottom.rgba[ib + 1]) as u64
+                    + top.rgba[ia + 2].abs_diff(bottom.rgba[ib + 2]) as u64;
                 samples += 3;
-                x += step_x;
+                x += coarse_step_x;
             }
-            dy += step_y;
         }
-        if samples == 0 {
+        let mad = if samples == 0 {
             255.0
         } else {
             total_diff as f64 / samples as f64
-        }
+        };
+        let tex_frac = textured_rows as f64 / sample_rows.max(1) as f64;
+        (mad, tex_frac)
     };
 
-    let mut best_ov = 0usize;
-    let mut best_mad = f64::MAX;
-    let mut ov = min_ov;
-    while ov <= max_ov {
-        let mad = evaluate_overlap(ov);
-        if mad < best_mad {
-            best_mad = mad;
-            best_ov = ov;
+    // Keep top-K diverse coarse candidates (preferring low MAD; slight penalty for all-blank bands)
+    let mut top_candidates: Vec<(f64, usize)> = Vec::with_capacity(24);
+    for ov in min_ov..=max_ov {
+        let (mad, tex_frac) = coarse_eval(ov);
+        let rank_score = mad + if tex_frac < 0.15 { 6.0 } else { 0.0 };
+        if top_candidates.len() < 18 {
+            top_candidates.push((rank_score, ov));
+            top_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        } else if rank_score < top_candidates.last().map(|x| x.0).unwrap_or(f64::MAX) {
+            top_candidates.pop();
+            top_candidates.push((rank_score, ov));
+            top_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         }
-        ov += 2;
     }
 
-    if best_ov > 0 {
-        let lo = best_ov.saturating_sub(3).max(min_ov);
-        let hi = (best_ov + 3).min(max_ov);
-        for candidate in lo..=hi {
-            let mad = evaluate_overlap(candidate);
-            if mad < best_mad {
-                best_mad = mad;
-                best_ov = candidate;
+    // Expand candidate set by +/- 1px around each coarse winner to guarantee pixel-exact alignment
+    let mut verify_list: Vec<usize> = Vec::with_capacity(top_candidates.len() * 3);
+    for &(_, ov) in &top_candidates {
+        for cand in [ov.saturating_sub(1), ov, (ov + 1).min(max_ov)] {
+            if cand >= min_ov && cand <= max_ov && !verify_list.contains(&cand) {
+                verify_list.push(cand);
             }
         }
     }
 
-    if best_mad <= 24.0 {
-        best_ov as u32
-    } else {
-        0
+    // 3. Dense pixel-by-pixel verification on all shortlisted candidates
+    let mut best_ov = 0usize;
+    let mut best_score = f64::MAX;
+    let mut best_mad = f64::MAX;
+    let mut best_exact = 0.0f64;
+
+    for ov in verify_list {
+        let top_base = sticky_top + scroll_h_top - ov;
+        let bot_base = sticky_top;
+        let step_y = if ov <= 160 { 1 } else { (ov / 160).max(1) };
+
+        let mut total_diff: u64 = 0;
+        let mut total_px: u64 = 0;
+        let mut exact_px: u64 = 0;
+        let mut edge_diff: u64 = 0;
+        let mut edge_px: u64 = 0;
+
+        let mut dy = 0usize;
+        while dy < ov {
+            let ra = (top_base + dy) * top_stride;
+            let rb = (bot_base + dy) * bot_stride;
+            let mut prev_luma: i32 = -1;
+            let mut x = start_x;
+            while x < end_x {
+                let ia = ra + x * 4;
+                let ib = rb + x * 4;
+                let dr = top.rgba[ia].abs_diff(bottom.rgba[ib]) as u64;
+                let dg = top.rgba[ia + 1].abs_diff(bottom.rgba[ib + 1]) as u64;
+                let db = top.rgba[ia + 2].abs_diff(bottom.rgba[ib + 2]) as u64;
+                let dsum = dr + dg + db;
+                total_diff += dsum;
+                total_px += 1;
+                if dr <= 4 && dg <= 4 && db <= 4 {
+                    exact_px += 1;
+                }
+                let luma = (top.rgba[ia] as i32 * 3 + top.rgba[ia + 1] as i32 * 6 + top.rgba[ia + 2] as i32) / 10;
+                if prev_luma >= 0 && (luma - prev_luma).abs() >= 8 {
+                    edge_diff += dsum;
+                    edge_px += 1;
+                }
+                prev_luma = luma;
+                x += dense_step_x;
+            }
+            dy += step_y;
+        }
+
+        if total_px == 0 {
+            continue;
+        }
+        let mad = total_diff as f64 / (total_px as f64 * 3.0);
+        let exact_ratio = exact_px as f64 / total_px as f64;
+        let edge_mad = if edge_px >= 16 {
+            edge_diff as f64 / (edge_px as f64 * 3.0)
+        } else {
+            mad + 4.0
+        };
+
+        // Combined pixel accuracy score: strongly favors exact edge/text pixel match;
+        // small tie-breaker prefers larger verified overlap on periodic/flat backgrounds.
+        let coverage_bonus = (ov as f64 / min_scroll_h as f64) * 0.85;
+        let score = mad + edge_mad * 0.65 - exact_ratio * 2.5 - coverage_bonus;
+
+        let acceptable = (mad <= 10.0 && exact_ratio >= 0.85)
+            || (mad <= 16.0 && exact_ratio >= 0.90 && edge_mad <= 18.0);
+        if acceptable && score < best_score {
+            best_score = score;
+            best_ov = ov;
+            best_mad = mad;
+            best_exact = exact_ratio;
+        }
     }
+
+    if best_ov > 0 && best_mad <= 16.0 && best_exact >= 0.85 {
+        OverlapMatch {
+            overlap: best_ov as u32,
+            sticky_top: sticky_top as u32,
+            sticky_bot: sticky_bot as u32,
+            duplicate_frame: false,
+        }
+    } else {
+        OverlapMatch {
+            overlap: 0,
+            sticky_top: 0,
+            sticky_bot: 0,
+            duplicate_frame: false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn detect_vertical_overlap(top: &RgbaFrame, bottom: &RgbaFrame, max_overlap_ratio: f64) -> u32 {
+    detect_vertical_overlap_detailed(top, bottom, max_overlap_ratio).overlap
 }
 
 fn frames_nearly_identical(a: &RgbaFrame, b: &RgbaFrame) -> bool {
@@ -1303,15 +1581,18 @@ fn frames_nearly_identical(a: &RgbaFrame, b: &RgbaFrame) -> bool {
     }
     let w = a.width as usize;
     let h = a.height as usize;
-    let step_x = (w / 48).max(1);
+    let left_m = if w > 120 { 6 } else { 0 };
+    let right_m = if w > 120 { 24 } else { 0 };
+    let end_x = w.saturating_sub(right_m).max(left_m + 1);
+    let step_x = ((end_x - left_m) / 48).max(1);
     let step_y = (h / 48).max(1);
     let mut sum_diff: u64 = 0;
     let mut samples: u64 = 0;
     let mut y = 0usize;
     while y < h {
-        let mut x = 0usize;
+        let mut x = left_m;
         let row = y * w * 4;
-        while x < w {
+        while x < end_x {
             let off = row + x * 4;
             if off + 2 < a.rgba.len() && off + 2 < b.rgba.len() {
                 sum_diff += a.rgba[off].abs_diff(b.rgba[off]) as u64;
@@ -1326,7 +1607,7 @@ fn frames_nearly_identical(a: &RgbaFrame, b: &RgbaFrame) -> bool {
     if samples == 0 {
         return false;
     }
-    (sum_diff as f64 / samples as f64) < 1.8
+    (sum_diff as f64 / samples as f64) < 1.5
 }
 
 fn stitch_rgba_frames(
@@ -1341,28 +1622,83 @@ fn stitch_rgba_frames(
         return Err("Invalid frame width".to_string());
     }
 
-    let mut overlaps: Vec<u32> = Vec::with_capacity(frames.len().saturating_sub(1));
-    let mut total_h: u32 = frames[0].height;
-    for i in 1..frames.len() {
-        let ov = detect_vertical_overlap(&frames[i - 1], &frames[i], max_overlap_ratio);
-        overlaps.push(ov);
-        let add_h = frames[i].height.saturating_sub(ov);
-        total_h = total_h.saturating_add(add_h).min(MAX_STITCH_HEIGHT);
+    if frames.len() == 1 {
+        let f0 = &frames[0];
+        let mut out_rgba = vec![0u8; (out_w as usize) * (f0.height as usize) * 4];
+        let src_stride = f0.width as usize * 4;
+        let dst_stride = out_w as usize * 4;
+        for y in 0..(f0.height as usize) {
+            out_rgba[y * dst_stride..(y + 1) * dst_stride]
+                .copy_from_slice(&f0.rgba[y * src_stride..y * src_stride + dst_stride]);
+        }
+        return Ok((
+            RgbaFrame {
+                width: out_w,
+                height: f0.height,
+                rgba: out_rgba,
+            },
+            Vec::new(),
+        ));
     }
 
-    let mut out_rgba = vec![0u8; (out_w as usize) * (total_h as usize) * 4];
+    // Deduplicate consecutive identical frames and compute exact pixel overlap per transition
+    let mut kept_indices: Vec<usize> = vec![0];
+    let mut matches: Vec<OverlapMatch> = Vec::with_capacity(frames.len().saturating_sub(1));
+    let mut overlaps: Vec<u32> = Vec::with_capacity(frames.len().saturating_sub(1));
+
+    for i in 1..frames.len() {
+        let prev_idx = *kept_indices.last().unwrap();
+        let m = detect_vertical_overlap_detailed(&frames[prev_idx], &frames[i], max_overlap_ratio);
+        if m.duplicate_frame {
+            continue;
+        }
+        overlaps.push(m.overlap);
+        matches.push(m);
+        kept_indices.push(i);
+    }
+
+    // Build exact (frame_idx, start_y, end_y) row slices with zero duplicate pixels and single header/footer
+    let mut slices: Vec<(usize, usize, usize)> = Vec::with_capacity(kept_indices.len() + 1);
+    let first_bot_trim = matches.first().map(|m| m.sticky_bot as usize).unwrap_or(0);
+    let f0_h = frames[kept_indices[0]].height as usize;
+    slices.push((kept_indices[0], 0, f0_h.saturating_sub(first_bot_trim)));
+
+    for (k, m) in matches.iter().enumerate() {
+        let f_idx = kept_indices[k + 1];
+        let fh = frames[f_idx].height as usize;
+        let start_y = (m.sticky_top as usize + m.overlap as usize).min(fh);
+        let end_y = fh.saturating_sub(m.sticky_bot as usize).max(start_y);
+        if end_y > start_y {
+            slices.push((f_idx, start_y, end_y));
+        }
+    }
+
+    // Append final sticky footer once at the very bottom if one was trimmed
+    if let Some(last_m) = matches.last() {
+        let last_bot = last_m.sticky_bot as usize;
+        if last_bot > 0 {
+            let last_idx = *kept_indices.last().unwrap();
+            let lh = frames[last_idx].height as usize;
+            slices.push((last_idx, lh.saturating_sub(last_bot), lh));
+        }
+    }
+
+    let total_h: usize = slices
+        .iter()
+        .map(|&(_, y0, y1)| y1.saturating_sub(y0))
+        .sum::<usize>()
+        .min(MAX_STITCH_HEIGHT as usize)
+        .max(1);
+
     let dst_stride = out_w as usize * 4;
+    let mut out_rgba = vec![0u8; total_h * dst_stride];
     let mut cursor_y: usize = 0;
 
-    for (idx, frame) in frames.iter().enumerate() {
-        let skip_y = if idx == 0 {
-            0usize
-        } else {
-            overlaps[idx - 1] as usize
-        };
+    for (f_idx, y0, y1) in slices {
+        let frame = &frames[f_idx];
         let src_stride = frame.width as usize * 4;
-        for src_y in skip_y..(frame.height as usize) {
-            if cursor_y >= total_h as usize {
+        for src_y in y0..y1 {
+            if cursor_y >= total_h {
                 break;
             }
             let src_offset = src_y * src_stride;
@@ -1397,53 +1733,14 @@ fn stitch_png_frames(frames_raw: &[String], max_overlap_ratio: f64) -> Result<Va
     for raw in frames_raw {
         frames.push(decode_png_data_url(raw)?);
     }
-
-    let out_w = frames.iter().map(|f| f.width).min().unwrap_or(0);
-    if out_w == 0 {
-        return Err("Invalid frame width".to_string());
-    }
-
-    let mut overlaps: Vec<u32> = Vec::with_capacity(frames.len().saturating_sub(1));
-    let mut total_h: u32 = frames[0].height;
-    for i in 1..frames.len() {
-        let ov = detect_vertical_overlap(&frames[i - 1], &frames[i], max_overlap_ratio);
-        overlaps.push(ov);
-        let add_h = frames[i].height.saturating_sub(ov);
-        total_h = total_h.saturating_add(add_h).min(MAX_STITCH_HEIGHT);
-    }
-
-    let mut out_rgba = vec![0u8; (out_w as usize) * (total_h as usize) * 4];
-    let dst_stride = out_w as usize * 4;
-    let mut cursor_y: usize = 0;
-
-    for (idx, frame) in frames.iter().enumerate() {
-        let skip_y = if idx == 0 {
-            0usize
-        } else {
-            overlaps[idx - 1] as usize
-        };
-        let src_stride = frame.width as usize * 4;
-        for src_y in skip_y..(frame.height as usize) {
-            if cursor_y >= total_h as usize {
-                break;
-            }
-            let src_offset = src_y * src_stride;
-            let dst_offset = cursor_y * dst_stride;
-            out_rgba[dst_offset..dst_offset + dst_stride]
-                .copy_from_slice(&frame.rgba[src_offset..src_offset + dst_stride]);
-            cursor_y += 1;
-        }
-    }
-
-    let final_h = cursor_y.max(1) as u32;
-    out_rgba.truncate((out_w as usize) * (final_h as usize) * 4);
-    let data_url = encode_png_data_url(out_w, final_h, &out_rgba)?;
+    let (stitched, overlaps) = stitch_rgba_frames(&frames, max_overlap_ratio)?;
+    let data_url = encode_png_data_url(stitched.width, stitched.height, &stitched.rgba)?;
 
     Ok(json!({
         "ok": true,
         "dataUrl": data_url,
-        "width": out_w,
-        "height": final_h,
+        "width": stitched.width,
+        "height": stitched.height,
         "frameCount": frames.len(),
         "overlaps": overlaps
     }))
@@ -1657,8 +1954,8 @@ fn compute_recording_dimensions(src_w: u32, src_h: u32, resolution: &str) -> (u3
     let ratio = (max_w as f64 / src_w.max(1) as f64)
         .min(max_h as f64 / src_h.max(1) as f64)
         .min(1.0);
-    let w = (((src_w as f64 * ratio).round() as u32) & !1).clamp(16, 4096);
-    let h = (((src_h as f64 * ratio).round() as u32) & !1).clamp(16, 4096);
+    let w = (((src_w as f64 * ratio).round() as u32) & !1).clamp(16, 7680);
+    let h = (((src_h as f64 * ratio).round() as u32) & !1).clamp(16, 4320);
     (w, h)
 }
 
@@ -1756,7 +2053,8 @@ fn rgba_to_scaled_rgb(
 fn encode_rgb_to_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8, out: &mut Vec<u8>) -> Result<(), String> {
     out.clear();
     let mut encoder = JpegEncoder::new(out, quality);
-    encoder.set_sampling_factor(JpegSamplingFactor::F_2_2);
+    // 4:4:4 full chroma resolution eliminates 4:2:0 color blur on UI text, thin lines, and icons
+    encoder.set_sampling_factor(JpegSamplingFactor::F_1_1);
     encoder.set_progressive(false);
     encoder.set_optimized_huffman_tables(false);
     encoder
@@ -1799,6 +2097,7 @@ fn annotations_overlay_json(list: &[RecordingAnnotationLayer]) -> Vec<Value> {
 struct RecordingShared {
     stop_flag: AtomicBool,
     paused_flag: AtomicBool,
+    esc_requested: AtomicBool,
     countdown_done: AtomicBool,
     frame_count: AtomicU32,
     bytes_written: AtomicU64,
@@ -1867,6 +2166,7 @@ fn sync_recording_indicator_from_shared(obox: &OboxApi, shared: &RecordingShared
         "height": b.height,
         "status": status,
         "paused": paused,
+        "escHint": "Ctrl+1 暂停 · Esc 退出",
         "masks": masks,
         "annotations": annotations
     }));
@@ -1929,19 +2229,19 @@ fn start_native_recording(
         apply_masks_to_frame(&mut first_frame, &initial_masks);
     }
 
-    // For region recording, always match exact selected region dimensions (rounded at most 1px to even)
-    let (out_w, out_h) = if spec.local_bounds.is_some() {
-        let w = (first_frame.width & !1).clamp(16, 4096);
-        let h = (first_frame.height & !1).clamp(16, 4096);
+    // Preserve native 1:1 physical pixel dimensions (identical to screenshots) for region & source modes
+    let (out_w, out_h) = if spec.local_bounds.is_some() || resolution == "source" || resolution.is_empty() {
+        let w = (first_frame.width & !1).clamp(16, 7680);
+        let h = (first_frame.height & !1).clamp(16, 4320);
         (w, h)
     } else {
         compute_recording_dimensions(first_frame.width, first_frame.height, resolution)
     };
     let target_fps = fps.clamp(5, 30);
     let jpeg_quality: u8 = match bitrate_mode {
-        "ultra" => 96,
-        "high" => 92,
-        _ => 88,
+        "ultra" => 98,
+        "high" => 96,
+        _ => 94,
     };
 
     let (dir, user_configured_dir) = resolve_recording_dir(save_dir, fallback_save_dir);
@@ -1962,6 +2262,7 @@ fn start_native_recording(
     let shared = Arc::new(RecordingShared {
         stop_flag: AtomicBool::new(false),
         paused_flag: AtomicBool::new(false),
+        esc_requested: AtomicBool::new(false),
         countdown_done: AtomicBool::new(false),
         frame_count: AtomicU32::new(0),
         bytes_written: AtomicU64::new(avi.bytes_written),
@@ -1990,6 +2291,7 @@ fn start_native_recording(
                 "status": "countdown",
                 "countdown": 3,
                 "paused": false,
+                "escHint": "Ctrl+1 暂停 · Esc 退出",
                 "masks": active_masks_to_overlay_json(&initial_masks),
                 "annotations": annotations_overlay_json(&initial_annotations)
             }));
@@ -2003,14 +2305,32 @@ fn start_native_recording(
         let mut rgb_buf = rgb_scratch;
         let mut jpg_buf = jpeg_scratch;
 
+        // Arm Esc only after any residual key press is released; edge-detect Ctrl+1 for pause/resume
+        let mut esc_armed = !is_escape_pressed();
+        let mut was_ctrl_1 = is_ctrl_1_pressed();
+
         // Wait 3.45s so the cinema film-leader countdown ("3 -> 2 -> 1") completely disappears before Frame 0
         let countdown_start = Instant::now();
         while countdown_start.elapsed() < Duration::from_millis(3450) {
+            let esc_now = is_escape_pressed();
+            if !esc_now {
+                esc_armed = true;
+            } else if esc_armed {
+                worker_shared.esc_requested.store(true, Ordering::SeqCst);
+                worker_shared.stop_flag.store(true, Ordering::SeqCst);
+            }
+            let ctrl1_now = is_ctrl_1_pressed();
+            if ctrl1_now && !was_ctrl_1 {
+                let prev = worker_shared.paused_flag.load(Ordering::SeqCst);
+                worker_shared.paused_flag.store(!prev, Ordering::SeqCst);
+            }
+            was_ctrl_1 = ctrl1_now;
+
             if worker_shared.stop_flag.load(Ordering::Relaxed) {
                 drop(avi);
                 return Ok((0, 0, 0));
             }
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(35));
         }
         worker_shared.countdown_done.store(true, Ordering::SeqCst);
 
@@ -2018,9 +2338,25 @@ fn start_native_recording(
 
         while !worker_shared.stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
+
+            let esc_now = is_escape_pressed();
+            if !esc_now {
+                esc_armed = true;
+            } else if esc_armed {
+                worker_shared.esc_requested.store(true, Ordering::SeqCst);
+                worker_shared.stop_flag.store(true, Ordering::SeqCst);
+                break;
+            }
+            let ctrl1_now = is_ctrl_1_pressed();
+            if ctrl1_now && !was_ctrl_1 {
+                let prev = worker_shared.paused_flag.load(Ordering::SeqCst);
+                worker_shared.paused_flag.store(!prev, Ordering::SeqCst);
+            }
+            was_ctrl_1 = ctrl1_now;
+
             if worker_shared.paused_flag.load(Ordering::Relaxed) {
                 last_tick = Instant::now();
-                thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(35));
                 continue;
             }
 
@@ -2423,6 +2759,7 @@ fn recording_status_json() -> Value {
         "ok": true,
         "recording": true,
         "paused": rec.shared.paused_flag.load(Ordering::Relaxed),
+        "escRequested": rec.shared.esc_requested.load(Ordering::Relaxed),
         "countingDown": !rec.shared.countdown_done.load(Ordering::Relaxed),
         "frameCount": rec.shared.frame_count.load(Ordering::Relaxed),
         "bytesWritten": rec.shared.bytes_written.load(Ordering::Relaxed),
@@ -2460,6 +2797,9 @@ mod win_scroll {
 
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const VK_ESCAPE: i32 = 0x1B;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_KEY_1: i32 = 0x31;
+    const VK_NUMPAD1: i32 = 0x61;
 
     pub fn get_cursor() -> Option<(i32, i32)> {
         let mut pt = Point { x: 0, y: 0 };
@@ -2475,6 +2815,15 @@ mod win_scroll {
 
     pub fn is_escape_down() -> bool {
         unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn is_ctrl_1_down() -> bool {
+        unsafe {
+            let ctrl = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+            let k1 = (GetAsyncKeyState(VK_KEY_1) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_NUMPAD1) as u16 & 0x8000) != 0;
+            ctrl && k1
+        }
     }
 
     pub fn wheel_down_at(x: i32, y: i32, ticks: i32) {
@@ -2544,6 +2893,17 @@ fn is_escape_pressed() -> bool {
     #[cfg(target_os = "windows")]
     {
         return win_scroll::is_escape_down();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn is_ctrl_1_pressed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return win_scroll::is_ctrl_1_down();
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -6591,6 +6951,28 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     sync_active_recording_indicator(&obox_c);
                 }
                 Ok(json!({ "ok": ok, "paused": false }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.togglePauseRecording", move |_| {
+                let mut ok = false;
+                let mut next_paused = false;
+                if let Ok(guard) = recording_slot().lock() {
+                    if let Some(rec) = guard.as_ref() {
+                        let cur = rec.shared.paused_flag.load(Ordering::SeqCst);
+                        next_paused = !cur;
+                        rec.shared.paused_flag.store(next_paused, Ordering::SeqCst);
+                        ok = true;
+                    }
+                }
+                if ok {
+                    sync_active_recording_indicator(&obox_c);
+                }
+                Ok(json!({ "ok": ok, "paused": next_paused }))
             });
         ctx.subscriptions.push(d);
     }

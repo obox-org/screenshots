@@ -98,6 +98,12 @@
         "category": "Screenshots"
       },
       {
+        "command": "screenshots.togglePauseRecording",
+        "title": "暂停 / 继续录屏",
+        "icon": "Pause",
+        "category": "Screenshots"
+      },
+      {
         "command": "screenshots.stopRecording",
         "title": "%cmd.stopRecording%",
         "icon": "Square",
@@ -657,19 +663,19 @@
         "title": "滚动拼接最大重叠搜索比例",
         "description": "长图垂直拼接时的最大重叠区域搜索比例",
         "type": "select",
-        "defaultValue": "0.72",
+        "defaultValue": "0.96",
         "options": [
           {
-            "value": "0.55",
-            "label": "55% (快速滚动)"
+            "value": "0.75",
+            "label": "75% (快速滚动)"
           },
           {
-            "value": "0.72",
-            "label": "72% (标准推荐)"
+            "value": "0.90",
+            "label": "90% (标准滚动)"
           },
           {
-            "value": "0.85",
-            "label": "85% (精细缓慢滚动)"
+            "value": "0.96",
+            "label": "96% (高精度逐像素拼接 · 推荐)"
           }
         ]
       },
