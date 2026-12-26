@@ -601,7 +601,7 @@
         </div>
 
         <!-- PixPin Floating Annotation Dock -->
-        <div class="pixpin-dock" id="annotDock" style="display:none;">
+        <div class="pixpin-dock" id="annotDock" style="display:none; flex-wrap:wrap;">
           <button class="btn active-tool" data-tool="rect" title="矩形 (按住 Shift 正方形)">矩形</button>
           <button class="btn" data-tool="roundRect" title="圆弧矩形 (圆角矩形)">圆弧矩形</button>
           <button class="btn" data-tool="ellipse" title="圆形 / 椭圆 (按住 Shift 正圆)">圆形</button>
@@ -609,6 +609,7 @@
           <button class="btn" data-tool="line" title="直线">直线</button>
           <button class="btn" data-tool="pen" title="画笔">画笔</button>
           <button class="btn" data-tool="highlighter" title="荧光笔">荧光笔</button>
+          <button class="btn" data-tool="blur" title="模糊打码（不显示文字）">模糊</button>
           <button class="btn" data-tool="mosaic" title="马赛克打码">马赛克</button>
           <button class="btn" data-tool="step" title="标数字（自动从1递增，可手输新文本，双击圆圈可改字）">标数字</button>
           <span id="stepBadgeControl" style="display:none; align-items:center; gap:4px; padding:0 4px;">
@@ -616,9 +617,43 @@
             <button class="btn" id="btnStepReset" title="重置标号为 1" style="padding:0 6px; height:26px;">重置1</button>
           </span>
           <button class="btn" data-tool="text" title="文本标注（点击输入，双击可修改）">文本</button>
+          <button class="btn" data-tool="eraser" id="btnEraserTool" title="橡皮擦（支持局部擦除形状与笔画；双击清空所有标注）">橡皮擦</button>
           <button class="btn" data-tool="select" title="拖动已绘制标注（双击文字/圆圈可编辑）">移动</button>
           <div class="divider-v"></div>
-          <div id="colorSwatches" style="display:flex; align-items:center; gap:5px;"></div>
+          <label style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; color:var(--wb-text-secondary);">
+            颜色 <input type="color" id="mainColorPicker" value="#ef4444" style="width:24px; height:24px; padding:1px; cursor:pointer;" />
+          </label>
+          <span id="shapeFillControl" style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--wb-text-secondary);">
+            背景 <input type="color" id="shapeFillPicker" value="#38bdf8" style="width:24px; height:24px; padding:1px; cursor:pointer;" />
+            透明 <input type="range" id="shapeFillOpacity" min="0" max="100" value="0" style="width:58px;" />
+            <span id="shapeFillOpacityVal" class="mono" style="width:30px;">0%</span>
+          </span>
+          <span id="textStyleControl" style="display:none; align-items:center; gap:5px; font-size:11.5px; color:var(--wb-text-secondary);">
+            <select id="textFontFamily" style="width:94px;">
+              <option value='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'>系统默认</option>
+              <option value='"Microsoft YaHei", "PingFang SC", sans-serif'>微软雅黑</option>
+              <option value='Georgia, "Songti SC", "SimSun", serif'>衬线宋体</option>
+              <option value='"KaiTi", "STKaiti", serif'>楷体</option>
+              <option value='ui-monospace, SFMono-Regular, Consolas, monospace'>等宽代码</option>
+            </select>
+            <select id="textFontSize" style="width:66px;">
+              <option value="14">14px</option>
+              <option value="18">18px</option>
+              <option value="22" selected>22px</option>
+              <option value="28">28px</option>
+              <option value="36">36px</option>
+              <option value="48">48px</option>
+              <option value="64">64px</option>
+            </select>
+            背景 <input type="color" id="textBgPicker" value="#0f172a" style="width:24px; height:24px; padding:1px; cursor:pointer;" />
+            <input type="range" id="textBgOpacity" min="0" max="100" value="0" style="width:54px;" />
+            <span id="textBgOpacityVal" class="mono" style="width:30px;">0%</span>
+          </span>
+          <span id="eraserControl" style="display:none; align-items:center; gap:5px; font-size:11.5px; color:var(--wb-text-secondary);">
+            大小 <input type="range" id="eraserSizeRange" min="8" max="64" value="24" style="width:68px;" />
+            <span id="eraserSizeVal" class="mono">24px</span>
+            <span style="font-size:11px; color:var(--wb-text-muted);">· 双击橡皮擦清空</span>
+          </span>
           <select id="strokeWidthSelect" title="线条粗细" style="width:66px;">
             <option value="2">2px</option>
             <option value="4" selected>4px</option>
@@ -630,7 +665,7 @@
           <button class="btn" id="btnRedo" title="重做 (Ctrl+Y)">重做</button>
           <button class="btn" id="btnClearAnnots" title="清空标注">清空</button>
           <div class="divider-v"></div>
-          <button class="btn" id="btnPinShot" title="贴图置顶浮窗">贴图置顶</button>
+          <button class="btn" id="btnPinShot" title="贴图置顶浮窗（支持缩放与右键标注）">贴图置顶</button>
           <button class="btn" id="btnSendToOcr" title="发送当前截图到 AI OCR 翻译">AI OCR 翻译</button>
           <button class="btn" id="btnCopyShot" title="复制图片到剪贴板">复制</button>
           <button class="btn primary" id="btnSaveShot" title="保存到本地文件">保存</button>
@@ -641,7 +676,8 @@
       <section class="panel" id="panel-scroll">
         <div class="subbar">
           <select id="scrollSourceSelect" style="max-width: 220px;"></select>
-          <button class="btn" id="btnScrollPickRegion">蒙版框选区域</button>
+          <button class="btn primary" id="btnScrollAutoOverlay">蒙版自动滚动截屏</button>
+          <button class="btn" id="btnScrollPickRegion">手动框选区域</button>
           <button class="btn primary" id="btnScrollAddFrame">+ 捕获当前帧</button>
           <button class="btn" id="btnScrollAutoToggle">开始自动连拍</button>
           <select id="scrollIntervalSelect" style="width:92px;">
@@ -669,6 +705,7 @@
               <div style="font-weight:600;">拼接结果预览</div>
               <div style="display:flex; align-items:center; gap:6px;">
                 <span class="badge mono" id="scrollResultMeta">未拼接</span>
+                <button class="btn" id="btnScrollPin" disabled>贴图置顶</button>
                 <button class="btn" id="btnScrollToAnnot" disabled>进入标注</button>
                 <button class="btn" id="btnScrollToOcr" disabled>AI OCR 翻译</button>
                 <button class="btn" id="btnScrollCopy" disabled>复制</button>
@@ -1125,6 +1162,20 @@
     <button class="btn" id="btnTextCancel">取消</button>
   </div>
 
+  <!-- In-app confirmation modal for clearing all annotations -->
+  <div id="clearAnnotsModal" style="display:none; position:fixed; inset:0; z-index:999; background:rgba(0,0,0,0.52); align-items:center; justify-content:center;">
+    <div style="width:320px; border-radius:10px; border:1px solid var(--wb-border-strong); background:var(--wb-surface); color:var(--wb-text); padding:16px; box-shadow:0 20px 44px rgba(0,0,0,0.45);">
+      <div style="font-size:14px; font-weight:600;">确认清空所有标注？</div>
+      <div id="clearAnnotsModalDesc" style="margin-top:6px; font-size:12px; color:var(--wb-text-secondary); line-height:1.5;">
+        清空后将移除画布上全部标注。
+      </div>
+      <div style="margin-top:14px; display:flex; justify-content:flex-end; gap:8px;">
+        <button class="btn" id="btnClearModalCancel">取消</button>
+        <button class="btn danger" id="btnClearModalConfirm">确认清空</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toastBox"></div>
 
   <script>
@@ -1139,7 +1190,7 @@
       activeTab: 'capture',
       sources: [],
       config: {
-        resolution: '1080p',
+        resolution: 'source',
         fps: 30,
         bitrateMode: 'high',
         imageFormat: 'png',
@@ -1157,6 +1208,13 @@
       croppedCanvas: null,
       tool: 'rect',
       color: '#ef4444',
+      shapeFillColor: '#38bdf8',
+      shapeFillOpacity: 0,
+      textFontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+      textFontSize: 22,
+      textBgColor: '#0f172a',
+      textBgOpacity: 0,
+      eraserSize: 24,
       strokeWidth: 4,
       annotations: [],
       redoStack: [],
@@ -1400,20 +1458,60 @@
     const capCtx = capCanvas.getContext('2d');
 
     function initColorSwatches() {
-      const wrap = $('colorSwatches');
-      wrap.innerHTML = '';
-      COLORS.forEach((col) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'swatch' + (col === state.color ? ' active' : '');
-        b.style.background = col;
-        b.title = col;
-        b.addEventListener('click', () => {
-          state.color = col;
-          wrap.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('active', s === b));
+      const mainPicker = $('mainColorPicker');
+      if (mainPicker) {
+        mainPicker.value = state.color;
+        mainPicker.addEventListener('input', (e) => { state.color = e.target.value; });
+      }
+      const fillPicker = $('shapeFillPicker');
+      const fillOp = $('shapeFillOpacity');
+      const fillOpVal = $('shapeFillOpacityVal');
+      if (fillPicker) {
+        fillPicker.addEventListener('input', (e) => {
+          state.shapeFillColor = e.target.value;
+          if (state.shapeFillOpacity === 0 && fillOp && fillOpVal) {
+            state.shapeFillOpacity = 0.35;
+            fillOp.value = '35';
+            fillOpVal.textContent = '35%';
+          }
         });
-        wrap.appendChild(b);
-      });
+      }
+      if (fillOp && fillOpVal) {
+        fillOp.addEventListener('input', (e) => {
+          const pct = Number(e.target.value) || 0;
+          state.shapeFillOpacity = pct / 100;
+          fillOpVal.textContent = pct + '%';
+        });
+      }
+      if ($('textFontFamily')) {
+        $('textFontFamily').addEventListener('change', (e) => { state.textFontFamily = e.target.value; });
+      }
+      if ($('textFontSize')) {
+        $('textFontSize').addEventListener('change', (e) => { state.textFontSize = Number(e.target.value) || 22; });
+      }
+      if ($('textBgPicker')) {
+        $('textBgPicker').addEventListener('input', (e) => {
+          state.textBgColor = e.target.value;
+          if (state.textBgOpacity === 0 && $('textBgOpacity') && $('textBgOpacityVal')) {
+            state.textBgOpacity = 0.75;
+            $('textBgOpacity').value = '75';
+            $('textBgOpacityVal').textContent = '75%';
+          }
+        });
+      }
+      if ($('textBgOpacity') && $('textBgOpacityVal')) {
+        $('textBgOpacity').addEventListener('input', (e) => {
+          const pct = Number(e.target.value) || 0;
+          state.textBgOpacity = pct / 100;
+          $('textBgOpacityVal').textContent = pct + '%';
+        });
+      }
+      if ($('eraserSizeRange') && $('eraserSizeVal')) {
+        $('eraserSizeRange').addEventListener('input', (e) => {
+          state.eraserSize = Number(e.target.value) || 24;
+          $('eraserSizeVal').textContent = state.eraserSize + 'px';
+        });
+      }
     }
     initColorSwatches();
 
@@ -1433,16 +1531,44 @@
       return trimmed || "1";
     }
 
+    function syncStudioAnnotControls() {
+      const t = state.tool;
+      const isShape = t === 'rect' || t === 'roundRect' || t === 'ellipse';
+      if ($('stepBadgeControl')) $('stepBadgeControl').style.display = t === 'step' ? 'inline-flex' : 'none';
+      if ($('shapeFillControl')) $('shapeFillControl').style.display = isShape ? 'inline-flex' : 'none';
+      if ($('textStyleControl')) $('textStyleControl').style.display = t === 'text' ? 'inline-flex' : 'none';
+      if ($('eraserControl')) $('eraserControl').style.display = t === 'eraser' ? 'inline-flex' : 'none';
+      if ($('strokeWidthSelect')) $('strokeWidthSelect').style.display = (t === 'text' || t === 'eraser') ? 'none' : 'inline-block';
+      capCanvas.style.cursor = t === 'select' ? 'move' : t === 'text' ? 'text' : 'crosshair';
+    }
+    function openClearAnnotsModal() {
+      if (state.annotations.length === 0) return;
+      $('clearAnnotsModalDesc').textContent = `当前共有 ${state.annotations.length} 项标注，确认全部清空吗？`;
+      $('clearAnnotsModal').style.display = 'flex';
+    }
     document.querySelectorAll('#annotDock [data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.tool = btn.dataset.tool;
         document.querySelectorAll('#annotDock [data-tool]').forEach((b) => {
           b.classList.toggle('active-tool', b === btn);
         });
-        const stepCtrl = $('stepBadgeControl');
-        if (stepCtrl) stepCtrl.style.display = state.tool === 'step' ? 'inline-flex' : 'none';
-        capCanvas.style.cursor = state.tool === 'select' ? 'move' : state.tool === 'text' ? 'text' : 'crosshair';
+        syncStudioAnnotControls();
       });
+    });
+    if ($('btnEraserTool')) {
+      $('btnEraserTool').addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        openClearAnnotsModal();
+      });
+    }
+    $('btnClearModalCancel').addEventListener('click', () => { $('clearAnnotsModal').style.display = 'none'; });
+    $('btnClearModalConfirm').addEventListener('click', () => {
+      state.annotations = [];
+      state.redoStack = [];
+      state.stepCounter = 1;
+      syncStepLabelUi("1");
+      $('clearAnnotsModal').style.display = 'none';
+      renderAnnotations();
     });
 
     $('stepValueInput').addEventListener('input', (e) => {
@@ -1646,9 +1772,56 @@
       return { label, radius, fontSize, pillW, pillH: diameter };
     }
 
+    const studioAnnotLayer = document.createElement('canvas');
+
+    function applyBlurRect(ctx, baseCanvas, x, y, w, h, radius) {
+      const rx = Math.max(0, Math.round(Math.min(x, x + w)));
+      const ry = Math.max(0, Math.round(Math.min(y, y + h)));
+      const rw = Math.min(baseCanvas.width - rx, Math.round(Math.abs(w)));
+      const rh = Math.min(baseCanvas.height - ry, Math.round(Math.abs(h)));
+      if (rw < 2 || rh < 2) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(rx, ry, rw, rh);
+      ctx.clip();
+      ctx.filter = `blur(${Math.max(4, radius)}px)`;
+      ctx.drawImage(baseCanvas, 0, 0);
+      ctx.filter = 'none';
+      ctx.restore();
+    }
+
     function drawSingleAnnotation(ctx, baseCanvas, a) {
       ctx.save();
+      if (a.type === 'eraser') {
+        if (a.points && a.points.length > 0) {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.strokeStyle = 'rgba(0,0,0,1)';
+          ctx.fillStyle = 'rgba(0,0,0,1)';
+          ctx.lineWidth = Math.max(4, a.width);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          if (a.points.length === 1) {
+            ctx.beginPath();
+            ctx.arc(a.points[0].x, a.points[0].y, Math.max(2, a.width / 2), 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(a.points[0].x, a.points[0].y);
+            for (let i = 1; i < a.points.length; i++) ctx.lineTo(a.points[i].x, a.points[i].y);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+        return;
+      }
       if (a.type === 'rect') {
+        if ((a.fillOpacity || 0) > 0 && a.fillColor) {
+          ctx.save();
+          ctx.globalAlpha = a.fillOpacity;
+          ctx.fillStyle = a.fillColor;
+          ctx.fillRect(a.x, a.y, a.w, a.h);
+          ctx.restore();
+        }
         ctx.strokeStyle = a.color;
         ctx.lineWidth = a.width;
         ctx.strokeRect(a.x, a.y, a.w, a.h);
@@ -1657,12 +1830,26 @@
         ctx.lineWidth = a.width;
         const r = Math.min(22, Math.max(8, Math.min(Math.abs(a.w), Math.abs(a.h)) * 0.22));
         drawRoundedRectPath(ctx, a.x, a.y, a.w, a.h, r);
+        if ((a.fillOpacity || 0) > 0 && a.fillColor) {
+          ctx.save();
+          ctx.globalAlpha = a.fillOpacity;
+          ctx.fillStyle = a.fillColor;
+          ctx.fill();
+          ctx.restore();
+        }
         ctx.stroke();
       } else if (a.type === 'ellipse') {
         ctx.strokeStyle = a.color;
         ctx.lineWidth = a.width;
         ctx.beginPath();
         ctx.ellipse(a.x + a.w / 2, a.y + a.h / 2, Math.abs(a.w / 2), Math.abs(a.h / 2), 0, 0, Math.PI * 2);
+        if ((a.fillOpacity || 0) > 0 && a.fillColor) {
+          ctx.save();
+          ctx.globalAlpha = a.fillOpacity;
+          ctx.fillStyle = a.fillColor;
+          ctx.fill();
+          ctx.restore();
+        }
         ctx.stroke();
       } else if (a.type === 'line') {
         ctx.strokeStyle = a.color;
@@ -1674,7 +1861,7 @@
         ctx.stroke();
       } else if (a.type === 'arrow') {
         drawArrow(ctx, a.x1, a.y1, a.x2, a.y2, a.width, a.color);
-      } else if (a.type === 'pen' || a.type === 'highlighter') {
+      } else if (a.type === 'pen' || a.type === 'highlighter' || a.type === 'eraser') {
         if (a.points && a.points.length > 1) {
           ctx.strokeStyle = a.color;
           ctx.lineWidth = a.type === 'highlighter' ? a.width * 3.5 : a.width;
@@ -1688,6 +1875,8 @@
           }
           ctx.stroke();
         }
+      } else if (a.type === 'blur') {
+        applyBlurRect(ctx, baseCanvas, a.x, a.y, a.w, a.h, Math.max(8, a.width * 2.5));
       } else if (a.type === 'mosaic') {
         applyMosaicRect(ctx, baseCanvas, a.x, a.y, a.w, a.h, Math.max(8, a.width * 3));
       } else if (a.type === 'step') {
@@ -1715,13 +1904,23 @@
         ctx.textBaseline = 'middle';
         ctx.fillText(label, a.x, a.y + 0.5);
       } else if (a.type === 'text') {
-        const fontSize = Math.max(16, a.width * 5);
-        ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
-        const metrics = ctx.measureText(a.text);
-        ctx.fillStyle = 'rgba(15, 17, 20, 0.72)';
-        ctx.fillRect(a.x - 6, a.y - fontSize - 2, metrics.width + 12, fontSize + 10);
+        const fontSize = a.fontSize || Math.max(16, a.width * 5);
+        const fontFamily = a.fontFamily || state.textFontFamily;
+        ctx.font = `600 ${fontSize}px ${fontFamily}`;
+        ctx.textBaseline = 'top';
+        const metrics = ctx.measureText(a.text || '');
+        if ((a.textBgOpacity || 0) > 0 && a.textBgColor) {
+          const px = Math.max(5, Math.round(fontSize * 0.28));
+          const py = Math.max(3, Math.round(fontSize * 0.16));
+          ctx.save();
+          ctx.globalAlpha = a.textBgOpacity;
+          ctx.fillStyle = a.textBgColor;
+          drawRoundedRectPath(ctx, a.x - px, a.y - py, metrics.width + px * 2, fontSize * 1.2 + py * 2, 5);
+          ctx.fill();
+          ctx.restore();
+        }
         ctx.fillStyle = a.color;
-        ctx.fillText(a.text, a.x, a.y);
+        ctx.fillText(a.text || '', a.x, a.y);
       }
       ctx.restore();
     }
@@ -1730,12 +1929,26 @@
       if (!state.croppedCanvas) return;
       capCtx.clearRect(0, 0, capCanvas.width, capCanvas.height);
       capCtx.drawImage(state.croppedCanvas, 0, 0);
-      for (const a of state.annotations) {
-        drawSingleAnnotation(capCtx, state.croppedCanvas, a);
+      const list = previewAnnot ? [...state.annotations, previewAnnot] : state.annotations;
+
+      for (const a of list) {
+        if (a.type === 'blur' || a.type === 'mosaic') {
+          drawSingleAnnotation(capCtx, state.croppedCanvas, a);
+        }
       }
-      if (previewAnnot) {
-        drawSingleAnnotation(capCtx, state.croppedCanvas, previewAnnot);
+
+      if (studioAnnotLayer.width !== capCanvas.width || studioAnnotLayer.height !== capCanvas.height) {
+        studioAnnotLayer.width = capCanvas.width;
+        studioAnnotLayer.height = capCanvas.height;
       }
+      const lctx = studioAnnotLayer.getContext('2d');
+      lctx.clearRect(0, 0, studioAnnotLayer.width, studioAnnotLayer.height);
+      for (const a of list) {
+        if (a.type !== 'blur' && a.type !== 'mosaic') {
+          drawSingleAnnotation(lctx, state.croppedCanvas, a);
+        }
+      }
+      capCtx.drawImage(studioAnnotLayer, 0, 0);
     }
 
     function hitTestAnnotation(pt) {
@@ -1869,10 +2082,15 @@
           $('textInputField').focus();
           return;
         }
-        if (state.tool === 'pen' || state.tool === 'highlighter') {
+        if (state.tool === 'pen' || state.tool === 'highlighter' || state.tool === 'eraser') {
           state.drawing = {
             kind: 'annot',
-            annot: { type: state.tool, points: [pt], color: state.color, width: state.strokeWidth },
+            annot: {
+              type: state.tool,
+              points: [pt],
+              color: state.color,
+              width: state.tool === 'eraser' ? state.eraserSize : state.strokeWidth,
+            },
           };
         } else if (state.tool === 'arrow' || state.tool === 'line') {
           state.drawing = {
@@ -1880,9 +2098,17 @@
             annot: { type: state.tool, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y, color: state.color, width: state.strokeWidth },
           };
         } else {
+          const isShape = state.tool === 'rect' || state.tool === 'roundRect' || state.tool === 'ellipse';
           state.drawing = {
             kind: 'annot',
-            annot: { type: state.tool, x: pt.x, y: pt.y, w: 0, h: 0, color: state.color, width: state.strokeWidth },
+            annot: {
+              type: state.tool,
+              x: pt.x, y: pt.y, w: 0, h: 0,
+              color: state.color,
+              width: state.strokeWidth,
+              fillColor: isShape ? state.shapeFillColor : undefined,
+              fillOpacity: isShape ? state.shapeFillOpacity : 0,
+            },
           };
         }
       }
@@ -1963,9 +2189,10 @@
         const a = state.drawing.annot;
         state.drawing = null;
         const valid =
+          (a.type === 'eraser' && a.points && a.points.length >= 1) ||
           (a.points && a.points.length > 1) ||
           ((a.type === 'arrow' || a.type === 'line') && Math.hypot(a.x2 - a.x1, a.y2 - a.y1) > 4) ||
-          ((a.type === 'rect' || a.type === 'roundRect' || a.type === 'ellipse' || a.type === 'mosaic') && (Math.abs(a.w) > 3 || Math.abs(a.h) > 3));
+          ((a.type === 'rect' || a.type === 'roundRect' || a.type === 'ellipse' || a.type === 'mosaic' || a.type === 'blur') && (Math.abs(a.w) > 3 || Math.abs(a.h) > 3));
         if (valid) {
           state.annotations.push(a);
           state.redoStack = [];
@@ -2024,6 +2251,10 @@
           text: val,
           color: state.color,
           width: state.strokeWidth,
+          fontFamily: state.textFontFamily,
+          fontSize: state.textFontSize,
+          textBgColor: state.textBgColor,
+          textBgOpacity: state.textBgOpacity,
         });
         state.redoStack = [];
         renderAnnotations();
@@ -2052,13 +2283,7 @@
       state.annotations.push(state.redoStack.pop());
       renderAnnotations();
     });
-    $('btnClearAnnots').addEventListener('click', () => {
-      state.annotations = [];
-      state.redoStack = [];
-      state.stepCounter = 1;
-      syncStepLabelUi("1");
-      renderAnnotations();
-    });
+    $('btnClearAnnots').addEventListener('click', openClearAnnotsModal);
     $('btnSelectAllCrop').addEventListener('click', () => {
       if (!state.rawCanvas) return;
       state.cropRect = { x: 0, y: 0, w: state.rawCanvas.width, h: state.rawCanvas.height };
@@ -2159,40 +2384,18 @@
     }
 
     // PixPin Floating Pin-to-Top Window
-    $('btnPinShot').addEventListener('click', () => {
+    $('btnPinShot').addEventListener('click', async () => {
       const dataUrl = getFlattenedDataUrl('png');
       if (!dataUrl) return;
-      const w = Math.max(220, Math.min(900, capCanvas.width + 24));
-      const h = Math.max(160, Math.min(680, capCanvas.height + 52));
-      const pinHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
-        html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0f1114;color:#eef1f6;font-family:sans-serif;display:flex;flex-direction:column;}
-        .bar{height:30px;padding:0 10px;display:flex;align-items:center;justify-content:space-between;background:#181b20;border-bottom:1px solid #262b34;font-size:11.5px;-webkit-app-region:drag;}
-        .bar button{-webkit-app-region:no-drag;background:#262b33;color:#eef1f6;border:1px solid #353c48;border-radius:4px;padding:2px 7px;font-size:11px;cursor:pointer;}
-        .bar input{-webkit-app-region:no-drag;width:64px;}
-        .view{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;background:#0a0c0f;}
-        img{max-width:100%;max-height:100%;object-fit:contain;transform-origin:center;transition:transform 80ms;}
-      </style></head><body>
-        <div class="bar"><span>📌 贴图置顶 (${capCanvas.width}×${capCanvas.height})</span><div style="display:flex;align-items:center;gap:6px;"><input id="op" type="range" min="30" max="100" value="100" title="透明度"/><button id="zReset">100%</button></div></div>
-        <div class="view"><img id="im" src="${dataUrl}" /></div>
-        <script>
-          let scale=1;const im=document.getElementById('im');
-          document.getElementById('op').addEventListener('input',e=>{im.style.opacity=e.target.value/100;});
-          document.getElementById('zReset').addEventListener('click',()=>{scale=1;im.style.transform='scale(1)';});
-          window.addEventListener('wheel',e=>{e.preventDefault();scale=Math.max(0.25,Math.min(4,scale+(e.deltaY<0?0.12:-0.12)));im.style.transform='scale('+scale.toFixed(2)+')';},{passive:false});
-        <\/script></body></html>`;
-
-      if (obox && obox.window && obox.window.openWindow) {
-        obox.window.openWindow({
-          title: `贴图 (${capCanvas.width}×${capCanvas.height})`,
-          target: 'floating',
-          alwaysOnTop: true,
-          width: w,
-          height: h,
-          html: pinHtml,
+      try {
+        await execCmd('screenshots.pinImage', {
+          dataUrl,
+          width: capCanvas.width,
+          height: capCanvas.height,
         });
-        showToast('已生成置顶贴图浮窗');
-      } else {
-        showToast('当前环境不支持置顶贴图浮窗');
+        showToast('已生成置顶贴图（滚轮缩放 · 右键可标注）');
+      } catch (e) {
+        showToast('贴图失败: ' + (e.message || e));
       }
     });
 
@@ -2388,6 +2591,7 @@
       $('scrollResultImg').style.display = 'none';
       $('scrollPreviewEmpty').style.display = 'flex';
       $('scrollResultMeta').textContent = '未拼接';
+      $('btnScrollPin').disabled = true;
       $('btnScrollToAnnot').disabled = true;
       $('btnScrollToOcr').disabled = true;
       $('btnScrollCopy').disabled = true;
@@ -2433,6 +2637,7 @@
           ? ` · 重叠去重 [${res.overlaps.join('px, ')}px]`
           : '';
         $('scrollResultMeta').textContent = `${res.width} × ${res.height} px${ovSummary}`;
+        $('btnScrollPin').disabled = false;
         $('btnScrollToAnnot').disabled = false;
         $('btnScrollToOcr').disabled = false;
         $('btnScrollCopy').disabled = false;
@@ -2446,6 +2651,31 @@
       }
     });
 
+    if ($('btnScrollAutoOverlay')) {
+      $('btnScrollAutoOverlay').addEventListener('click', async () => {
+        try {
+          await execCmd('screenshots.scrollCapture');
+        } catch (e) {
+          showToast('启动自动滚动截屏失败: ' + (e.message || e));
+        }
+      });
+    }
+    if ($('btnScrollPin')) {
+      $('btnScrollPin').addEventListener('click', async () => {
+        if (!state.scrollStitchedUrl) return;
+        const sz = state.scrollStitchedSize || { width: 800, height: 1200 };
+        try {
+          await execCmd('screenshots.pinImage', {
+            dataUrl: state.scrollStitchedUrl,
+            width: sz.width,
+            height: sz.height,
+          });
+          showToast('长图已贴图置顶（自动缩放 · 滚轮可缩放 · 右键可标注）');
+        } catch (e) {
+          showToast('贴图失败: ' + (e.message || e));
+        }
+      });
+    }
     $('btnScrollToAnnot').addEventListener('click', () => {
       if (!state.scrollStitchedUrl) return;
       switchTab('capture');
@@ -2624,7 +2854,7 @@
     async function startScreenRecording() {
       if (state.recNativeActive) return;
       try {
-        const resolution = $('recResolution').value || '1080p';
+        const resolution = $('recResolution').value || 'source';
         const fps = Number($('recFps').value) || 24;
         const bitrateMode = $('recBitrate').value || 'high';
         let payload = { resolution, fps, bitrateMode };
@@ -2695,7 +2925,6 @@
     }
 
     async function stopActiveRecording() {
-      if (!state.recNativeActive) return;
       try {
         stopRecordingPoller();
         const res = await execCmd('screenshots.stopRecording');
@@ -2703,12 +2932,12 @@
         state.recSelection = null;
         $('recRegionBadge').textContent = '未开始录制';
         if (res && res.ok) {
-          state.recOutputFilePath = res.filePath || '';
+          state.recOutputFilePath = res.savedPath || res.filePath || '';
           const mb = ((res.fileSizeBytes || 0) / (1024 * 1024)).toFixed(2);
           const sec = ((res.durationMs || 0) / 1000).toFixed(1);
           $('recOutputInfo').textContent = `${res.width}×${res.height} · ${res.frameCount} 帧 · ${sec}s · ${mb} MB (MJPEG AVI)\n${state.recOutputFilePath}`;
           $('recOutputCard').style.display = 'flex';
-          showToast('录屏已保存完成，可直接播放或另存');
+          showToast('录屏已保存: ' + state.recOutputFilePath);
         } else {
           showToast('停止录屏异常: ' + ((res && res.error) || '未知错误'));
         }

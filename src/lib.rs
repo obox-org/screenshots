@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
+use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor as JpegSamplingFactor};
 use obox_ext_sdk::{
     obox_export_extension, AiChatRequest, ExtensionContext, FileDialogFilter,
     KeybindingRegistration, OboxApi, OpenDialogOptions, OpenNewWindowOptions, SaveDialogOptions,
@@ -26,6 +26,7 @@ static PENDING_ACTION: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
 static STORAGE_DIR: OnceLock<Mutex<String>> = OnceLock::new();
 static RECORDING_SLOT: OnceLock<Mutex<Option<ActiveRecording>>> = OnceLock::new();
 static PRE_RECORDING_MASKS: OnceLock<Mutex<Vec<MaskRegion>>> = OnceLock::new();
+static SCROLL_SLOT: OnceLock<Mutex<Option<ActiveScrollSession>>> = OnceLock::new();
 
 fn pending_action_slot() -> &'static Mutex<Option<Value>> {
     PENDING_ACTION.get_or_init(|| Mutex::new(None))
@@ -41,6 +42,10 @@ fn recording_slot() -> &'static Mutex<Option<ActiveRecording>> {
 
 fn pre_recording_masks_slot() -> &'static Mutex<Vec<MaskRegion>> {
     PRE_RECORDING_MASKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn scroll_slot() -> &'static Mutex<Option<ActiveScrollSession>> {
+    SCROLL_SLOT.get_or_init(|| Mutex::new(None))
 }
 
 fn set_pending_action(payload: Value) {
@@ -78,7 +83,7 @@ fn now_ms() -> i64 {
 
 fn default_config() -> Value {
     json!({
-        "resolution": "1080p",
+        "resolution": "source",
         "fps": 24,
         "bitrateMode": "high",
         "imageFormat": "png",
@@ -98,6 +103,8 @@ fn default_config() -> Value {
         "coverColor": "#0f172a",
         "showRecordingBorder": true,
         "scrollIntervalMs": 1800,
+        "scrollAutoIntervalMs": 360,
+        "scrollStepTicks": 120,
         "scrollMaxOverlap": 0.72,
         "ocrTargetLang": "简体中文",
         "ocrCustomPrompt": "",
@@ -1120,6 +1127,98 @@ fn detect_vertical_overlap(top: &RgbaFrame, bottom: &RgbaFrame, max_overlap_rati
     }
 }
 
+fn frames_nearly_identical(a: &RgbaFrame, b: &RgbaFrame) -> bool {
+    if a.width != b.width || a.height != b.height || a.width == 0 || a.height == 0 {
+        return false;
+    }
+    let w = a.width as usize;
+    let h = a.height as usize;
+    let step_x = (w / 48).max(1);
+    let step_y = (h / 48).max(1);
+    let mut sum_diff: u64 = 0;
+    let mut samples: u64 = 0;
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        let row = y * w * 4;
+        while x < w {
+            let off = row + x * 4;
+            if off + 2 < a.rgba.len() && off + 2 < b.rgba.len() {
+                sum_diff += a.rgba[off].abs_diff(b.rgba[off]) as u64;
+                sum_diff += a.rgba[off + 1].abs_diff(b.rgba[off + 1]) as u64;
+                sum_diff += a.rgba[off + 2].abs_diff(b.rgba[off + 2]) as u64;
+                samples += 3;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if samples == 0 {
+        return false;
+    }
+    (sum_diff as f64 / samples as f64) < 1.8
+}
+
+fn stitch_rgba_frames(
+    frames: &[RgbaFrame],
+    max_overlap_ratio: f64,
+) -> Result<(RgbaFrame, Vec<u32>), String> {
+    if frames.is_empty() {
+        return Err("At least one frame is required".to_string());
+    }
+    let out_w = frames.iter().map(|f| f.width).min().unwrap_or(0);
+    if out_w == 0 {
+        return Err("Invalid frame width".to_string());
+    }
+
+    let mut overlaps: Vec<u32> = Vec::with_capacity(frames.len().saturating_sub(1));
+    let mut total_h: u32 = frames[0].height;
+    for i in 1..frames.len() {
+        let ov = detect_vertical_overlap(&frames[i - 1], &frames[i], max_overlap_ratio);
+        overlaps.push(ov);
+        let add_h = frames[i].height.saturating_sub(ov);
+        total_h = total_h.saturating_add(add_h).min(MAX_STITCH_HEIGHT);
+    }
+
+    let mut out_rgba = vec![0u8; (out_w as usize) * (total_h as usize) * 4];
+    let dst_stride = out_w as usize * 4;
+    let mut cursor_y: usize = 0;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let skip_y = if idx == 0 {
+            0usize
+        } else {
+            overlaps[idx - 1] as usize
+        };
+        let src_stride = frame.width as usize * 4;
+        for src_y in skip_y..(frame.height as usize) {
+            if cursor_y >= total_h as usize {
+                break;
+            }
+            let src_offset = src_y * src_stride;
+            let dst_offset = cursor_y * dst_stride;
+            if src_offset + dst_stride <= frame.rgba.len()
+                && dst_offset + dst_stride <= out_rgba.len()
+            {
+                out_rgba[dst_offset..dst_offset + dst_stride]
+                    .copy_from_slice(&frame.rgba[src_offset..src_offset + dst_stride]);
+                cursor_y += 1;
+            }
+        }
+    }
+
+    let final_h = cursor_y.max(1) as u32;
+    out_rgba.truncate((out_w as usize) * (final_h as usize) * 4);
+    Ok((
+        RgbaFrame {
+            width: out_w,
+            height: final_h,
+            rgba: out_rgba,
+        },
+        overlaps,
+    ))
+}
+
 fn stitch_png_frames(frames_raw: &[String], max_overlap_ratio: f64) -> Result<Value, String> {
     if frames_raw.is_empty() {
         return Err("At least one PNG frame is required".to_string());
@@ -1370,6 +1469,7 @@ impl MjpegAviWriter {
             .map_err(|e| format!("AVI header rewrite error: {e}"))?;
         file.flush()
             .map_err(|e| format!("AVI final flush error: {e}"))?;
+        let _ = file.sync_all();
 
         Ok((frame_count, self.bytes_written))
     }
@@ -1377,11 +1477,12 @@ impl MjpegAviWriter {
 
 fn compute_recording_dimensions(src_w: u32, src_h: u32, resolution: &str) -> (u32, u32) {
     let (max_w, max_h) = match resolution {
-        "source" => (3840u32, 2160u32),
+        "source" => (7680u32, 4320u32),
         "1440p" => (2560u32, 1440u32),
         "720p" => (1280u32, 720u32),
         "480p" => (854u32, 480u32),
-        _ => (1920u32, 1080u32),
+        "1080p" => (1920u32, 1080u32),
+        _ => (7680u32, 4320u32),
     };
     let ratio = (max_w as f64 / src_w.max(1) as f64)
         .min(max_h as f64 / src_h.max(1) as f64)
@@ -1419,16 +1520,62 @@ fn rgba_to_scaled_rgb(
     let dw = dst_w as usize;
     let dh = dst_h as usize;
 
+    // 1px odd-to-even trim: direct 1:1 crop with zero resampling or ClearType color fringing
+    if sw >= dw && (sw - dw) <= 1 && sh >= dh && (sh - dh) <= 1 {
+        for dy in 0..dh {
+            let row_off = dy * sw * 4;
+            for dx in 0..dw {
+                let off = row_off + dx * 4;
+                if off + 2 < src_rgba.len() {
+                    dst_rgb.push(src_rgba[off]);
+                    dst_rgb.push(src_rgba[off + 1]);
+                    dst_rgb.push(src_rgba[off + 2]);
+                } else {
+                    dst_rgb.extend_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        return;
+    }
+
+    // Smooth bilinear resampling when actually downscaling to eliminate subpixel rainbow noise
+    let scale_x = sw as f64 / dw.max(1) as f64;
+    let scale_y = sh as f64 / dh.max(1) as f64;
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+
     for dy in 0..dh {
-        let sy = (dy * sh / dh).min(sh.saturating_sub(1));
-        let row_off = sy * sw * 4;
+        let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_y as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let wy = fy - y0 as f64;
+        let iy = 1.0 - wy;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
         for dx in 0..dw {
-            let sx = (dx * sw / dw).min(sw.saturating_sub(1));
-            let off = row_off + sx * 4;
-            if off + 2 < src_rgba.len() {
-                dst_rgb.push(src_rgba[off]);
-                dst_rgb.push(src_rgba[off + 1]);
-                dst_rgb.push(src_rgba[off + 2]);
+            let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_x as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let wx = fx - x0 as f64;
+            let ix = 1.0 - wx;
+
+            let o00 = row0 + x0 * 4;
+            let o10 = row0 + x1 * 4;
+            let o01 = row1 + x0 * 4;
+            let o11 = row1 + x1 * 4;
+
+            if o11 + 2 < src_rgba.len() {
+                let w00 = ix * iy;
+                let w10 = wx * iy;
+                let w01 = ix * wy;
+                let w11 = wx * wy;
+                for c in 0..3 {
+                    let v = src_rgba[o00 + c] as f64 * w00
+                        + src_rgba[o10 + c] as f64 * w10
+                        + src_rgba[o01 + c] as f64 * w01
+                        + src_rgba[o11 + c] as f64 * w11;
+                    dst_rgb.push(v.round().clamp(0.0, 255.0) as u8);
+                }
             } else {
                 dst_rgb.extend_from_slice(&[0, 0, 0]);
             }
@@ -1438,8 +1585,10 @@ fn rgba_to_scaled_rgb(
 
 fn encode_rgb_to_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8, out: &mut Vec<u8>) -> Result<(), String> {
     out.clear();
-    #[allow(unused_mut)]
     let mut encoder = JpegEncoder::new(out, quality);
+    encoder.set_sampling_factor(JpegSamplingFactor::F_2_2);
+    encoder.set_progressive(false);
+    encoder.set_optimized_huffman_tables(false);
     encoder
         .encode(rgb, w as u16, h as u16, JpegColorType::Rgb)
         .map_err(|e| format!("JPEG encode error: {e}"))
@@ -1455,6 +1604,7 @@ struct RecordingShared {
     height: u32,
     fps: u32,
     file_path: PathBuf,
+    user_configured_dir: bool,
     region_bounds: Option<RectI32>,
     show_border: bool,
     masks: Mutex<Vec<MaskRegion>>,
@@ -1466,17 +1616,17 @@ struct ActiveRecording {
     handle: Option<JoinHandle<Result<(u32, u64, u64), String>>>,
 }
 
-fn resolve_recording_dir(custom_dir: Option<&str>) -> PathBuf {
-    if let Some(raw) = custom_dir {
-        let trimmed = raw.trim();
+fn resolve_recording_dir(rec_dir: Option<&str>, fallback_save_dir: Option<&str>) -> (PathBuf, bool) {
+    for cand in [rec_dir, fallback_save_dir].into_iter().flatten() {
+        let trimmed = cand.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
             if fs::create_dir_all(&p).is_ok() {
-                return p;
+                return (p, true);
             }
         }
     }
-    get_recordings_dir()
+    (get_recordings_dir(), false)
 }
 
 fn sync_recording_indicator_from_shared(obox: &OboxApi, shared: &RecordingShared) {
@@ -1543,10 +1693,11 @@ fn start_native_recording(
     bitrate_mode: &str,
     indicator_bounds: Option<RectI32>,
     save_dir: Option<&str>,
+    fallback_save_dir: Option<&str>,
     show_border: bool,
 ) -> Result<Value, String> {
-    // Stop any previous active recording first
-    let _ = stop_native_recording(obox);
+    // Stop any previous active recording silently
+    let _ = stop_native_recording_internal(obox, false);
 
     let initial_masks = pre_recording_masks_slot()
         .lock()
@@ -1559,15 +1710,22 @@ fn start_native_recording(
         apply_masks_to_frame(&mut first_frame, &initial_masks);
     }
 
-    let (out_w, out_h) = compute_recording_dimensions(first_frame.width, first_frame.height, resolution);
+    // For region recording, always match exact selected region dimensions (rounded at most 1px to even)
+    let (out_w, out_h) = if spec.local_bounds.is_some() {
+        let w = (first_frame.width & !1).clamp(16, 4096);
+        let h = (first_frame.height & !1).clamp(16, 4096);
+        (w, h)
+    } else {
+        compute_recording_dimensions(first_frame.width, first_frame.height, resolution)
+    };
     let target_fps = fps.clamp(5, 30);
     let jpeg_quality: u8 = match bitrate_mode {
-        "ultra" => 90,
-        "high" => 82,
-        _ => 72,
+        "ultra" => 96,
+        "high" => 92,
+        _ => 88,
     };
 
-    let dir = resolve_recording_dir(save_dir);
+    let (dir, user_configured_dir) = resolve_recording_dir(save_dir, fallback_save_dir);
     let file_path = dir.join(format!("recording-{}.avi", now_ms()));
     let mut avi = MjpegAviWriter::create(&file_path, out_w, out_h, target_fps)?;
 
@@ -1598,6 +1756,7 @@ fn start_native_recording(
         height: out_h,
         fps: target_fps,
         file_path: file_path.clone(),
+        user_configured_dir,
         region_bounds,
         show_border: show_indicator,
         masks: Mutex::new(initial_masks.clone()),
@@ -1703,6 +1862,10 @@ fn start_native_recording(
 }
 
 fn stop_native_recording(obox: &OboxApi) -> Result<Value, String> {
+    stop_native_recording_internal(obox, true)
+}
+
+fn stop_native_recording_internal(obox: &OboxApi, prompt_if_default: bool) -> Result<Value, String> {
     let _ = obox.env.set_recording_indicator(json!({ "active": false }));
     let active = recording_slot()
         .lock()
@@ -1730,16 +1893,64 @@ fn stop_native_recording(obox: &OboxApi) -> Result<Value, String> {
         ))
     };
     let (frame_count, file_size_bytes, duration_ms) = outcome?;
+    let internal_path = rec.shared.file_path.to_string_lossy().to_string();
+    let verified_size = fs::metadata(&rec.shared.file_path)
+        .map(|m| m.len())
+        .unwrap_or(file_size_bytes);
+    if verified_size <= AVI_HEADER_BYTES as u64 {
+        return Err("录屏文件未成功写入有效视频帧".to_string());
+    }
+
+    let mut final_saved_path = internal_path.clone();
+    if prompt_if_default && !rec.shared.user_configured_dir {
+        let default_name = rec
+            .shared
+            .file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("recording.avi")
+            .to_string();
+        let picked = obox.window.show_save_dialog(Some(&SaveDialogOptions {
+            title: Some("保存录屏视频".to_string()),
+            default_path: Some(default_name),
+            filters: Some(vec![FileDialogFilter {
+                name: "AVI Video (MJPEG)".to_string(),
+                extensions: vec!["avi".to_string()],
+            }]),
+        }));
+        if let Some(dest) = picked {
+            if fs::copy(&rec.shared.file_path, &dest).is_ok() {
+                final_saved_path = dest;
+            }
+        }
+    }
+
+    if prompt_if_default {
+        let _ = obox.window.show_notification(&ShowNotificationOptions {
+            title: Some("录屏已保存".to_string()),
+            body: Some(format!(
+                "{}×{} · {}",
+                rec.shared.width, rec.shared.height, final_saved_path
+            )),
+            tone: Some("success".to_string()),
+            icon: Some("Video".to_string()),
+            duration_ms: Some(3600),
+            ..Default::default()
+        });
+    }
+
     Ok(json!({
         "ok": true,
         "recording": false,
-        "filePath": rec.shared.file_path.to_string_lossy().to_string(),
+        "filePath": final_saved_path,
+        "savedPath": final_saved_path,
+        "internalPath": internal_path,
         "width": rec.shared.width,
         "height": rec.shared.height,
         "fps": rec.shared.fps,
         "frameCount": frame_count,
         "durationMs": duration_ms,
-        "fileSizeBytes": file_size_bytes
+        "fileSizeBytes": verified_size
     }))
 }
 
@@ -1846,54 +2057,1635 @@ fn recording_status_json() -> Value {
 }
 
 // ============================================================================
-// Floating Pin-to-Top Image Viewer HTML Builder
+// Simulated Slow Auto-Scroll Engine (Up/Down Mouse Wheel + Live Stitching)
 // ============================================================================
 
-fn build_pin_window_html(data_url: &str, width: u32, height: u32) -> String {
-    format!(
-        r#"<!DOCTYPE html>
+#[cfg(target_os = "windows")]
+mod win_scroll {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn mouse_event(dw_flags: u32, dx: u32, dy: u32, dw_data: i32, dw_extra_info: usize);
+    }
+
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+
+    pub fn wheel_down_at(x: i32, y: i32, ticks: i32) {
+        unsafe {
+            let _ = SetCursorPos(x, y);
+            let step = -(ticks.abs().clamp(30, 360));
+            mouse_event(MOUSEEVENTF_WHEEL, 0, 0, step, 0);
+        }
+    }
+}
+
+fn simulate_wheel_down(x: i32, y: i32, ticks: i32) {
+    #[cfg(target_os = "windows")]
+    {
+        win_scroll::wheel_down_at(x, y, ticks);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let steps = ((ticks.abs() + 90) / 120).clamp(1, 3);
+        let sx = x.to_string();
+        let sy = y.to_string();
+        let _ = std::process::Command::new("xdotool")
+            .args(["mousemove", "--sync", &sx, &sy])
+            .status();
+        for _ in 0..steps {
+            let _ = std::process::Command::new("xdotool")
+                .args(["click", "5"])
+                .status();
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (x, y, ticks);
+    }
+}
+
+fn compute_scroll_cursor_pos(spec: &CaptureSpec) -> (i32, i32) {
+    if let Ok(monitors) = Monitor::all() {
+        if !monitors.is_empty() {
+            let idx = pick_matching_monitor_index(&monitors, spec);
+            let mon = &monitors[idx];
+            let mx = mon.x().unwrap_or(0) as f64;
+            let my = mon.y().unwrap_or(0) as f64;
+            let mw = mon.width().unwrap_or(1920).max(1) as f64;
+            let mh = mon.height().unwrap_or(1080).max(1) as f64;
+            if let (Some(lb), Some(db)) = (spec.local_bounds, spec.display_bounds) {
+                let rx = (lb.x as f64 + lb.width as f64 * 0.5) / db.width.max(1) as f64;
+                let ry = (lb.y as f64 + lb.height as f64 * 0.5) / db.height.max(1) as f64;
+                return (
+                    (mx + rx * mw).round() as i32,
+                    (my + ry * mh).round() as i32,
+                );
+            }
+            return ((mx + mw * 0.5).round() as i32, (my + mh * 0.5).round() as i32);
+        }
+    }
+    if let Some(gb) = spec.global_bounds {
+        return (
+            gb.x + (gb.width as i32) / 2,
+            gb.y + (gb.height as i32) / 2,
+        );
+    }
+    (400, 400)
+}
+
+#[derive(Clone)]
+struct ScrollCaptureResult {
+    data_url: String,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    overlaps: Vec<u32>,
+}
+
+struct ScrollShared {
+    stop_flag: AtomicBool,
+    running: AtomicBool,
+    frame_count: AtomicU32,
+    estimated_height: AtomicU32,
+    stopped_reason: Mutex<String>,
+    region_bounds: Option<RectI32>,
+    result: Mutex<Option<ScrollCaptureResult>>,
+    last_error: Mutex<Option<String>>,
+}
+
+struct ActiveScrollSession {
+    shared: Arc<ScrollShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn stop_active_scroll_session(obox: &OboxApi) -> Result<Value, String> {
+    let _ = obox.env.set_recording_indicator(json!({ "active": false }));
+    let active = scroll_slot()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    let Some(mut sess) = active else {
+        return Ok(json!({ "ok": false, "error": "No active scroll capture session" }));
+    };
+    sess.shared.stop_flag.store(true, Ordering::SeqCst);
+    if let Some(handle) = sess.handle.take() {
+        let _ = handle.join();
+    }
+    let reason = sess
+        .shared
+        .stopped_reason
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "user".to_string());
+    let err = sess
+        .shared
+        .last_error
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let res_opt = sess
+        .shared
+        .result
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let region_json = sess.shared.region_bounds.map(|b| {
+        json!({
+            "x": b.x,
+            "y": b.y,
+            "width": b.width,
+            "height": b.height
+        })
+    });
+    if let Some(res) = res_opt {
+        Ok(json!({
+            "ok": true,
+            "dataUrl": res.data_url,
+            "width": res.width,
+            "height": res.height,
+            "frameCount": res.frame_count,
+            "overlaps": res.overlaps,
+            "stoppedReason": reason,
+            "regionBounds": region_json
+        }))
+    } else {
+        Err(err.unwrap_or_else(|| "滚动截屏未捕获到有效画面".to_string()))
+    }
+}
+
+fn start_auto_scroll_session(
+    obox: &OboxApi,
+    spec: CaptureSpec,
+    region_bounds: Option<RectI32>,
+    interval_ms: u64,
+    step_ticks: i32,
+    max_overlap_ratio: f64,
+) -> Result<Value, String> {
+    let _ = stop_active_scroll_session(obox);
+
+    let first_frame = capture_spec_rgba(&spec)?;
+    let init_h = first_frame.height;
+    let init_w = first_frame.width;
+    let (scroll_x, scroll_y) = compute_scroll_cursor_pos(&spec);
+    let interval = interval_ms.clamp(220, 2000);
+    let ticks = step_ticks.clamp(40, 360);
+    let max_ov = max_overlap_ratio.clamp(0.35, 0.90);
+
+    if let Some(b) = region_bounds {
+        let _ = obox.env.set_recording_indicator(json!({
+            "active": true,
+            "x": b.x,
+            "y": b.y,
+            "width": b.width,
+            "height": b.height,
+            "paused": false,
+            "label": "滚动截屏中",
+            "masks": []
+        }));
+    }
+
+    let shared = Arc::new(ScrollShared {
+        stop_flag: AtomicBool::new(false),
+        running: AtomicBool::new(true),
+        frame_count: AtomicU32::new(1),
+        estimated_height: AtomicU32::new(init_h),
+        stopped_reason: Mutex::new(String::new()),
+        region_bounds,
+        result: Mutex::new(None),
+        last_error: Mutex::new(None),
+    });
+
+    let worker_shared = Arc::clone(&shared);
+    let handle = thread::spawn(move || {
+        let mut frames: Vec<RgbaFrame> = Vec::with_capacity(32);
+        let mut est_h = first_frame.height;
+        frames.push(first_frame);
+
+        let mut consecutive_same: u32 = 0;
+        let mut reason = "user".to_string();
+
+        // Give the target window a brief moment after overlay closes
+        thread::sleep(Duration::from_millis(180));
+
+        while !worker_shared.stop_flag.load(Ordering::Relaxed) {
+            // Smooth two-pulse downward mouse wheel scroll for gentle scrolling
+            let half_ticks = (ticks / 2).max(30);
+            simulate_wheel_down(scroll_x, scroll_y, half_ticks);
+            thread::sleep(Duration::from_millis(55));
+            if worker_shared.stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            simulate_wheel_down(scroll_x, scroll_y, ticks - half_ticks);
+
+            // Sleep in small increments so clicking Stop responds immediately
+            let mut waited = 0u64;
+            while waited < interval {
+                if worker_shared.stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let step = (interval - waited).min(45);
+                thread::sleep(Duration::from_millis(step));
+                waited += step;
+            }
+            if worker_shared.stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+
+            match capture_spec_rgba(&spec) {
+                Ok(next_frame) => {
+                    if let Some(prev) = frames.last() {
+                        if frames_nearly_identical(prev, &next_frame) {
+                            consecutive_same += 1;
+                            if consecutive_same >= 2 {
+                                reason = "bottom".to_string();
+                                break;
+                            }
+                            continue;
+                        }
+                        consecutive_same = 0;
+                        let ov = detect_vertical_overlap(prev, &next_frame, max_ov);
+                        let added = next_frame.height.saturating_sub(ov);
+                        est_h = est_h.saturating_add(added).min(MAX_STITCH_HEIGHT);
+                    }
+                    frames.push(next_frame);
+                    worker_shared
+                        .frame_count
+                        .store(frames.len() as u32, Ordering::Relaxed);
+                    worker_shared
+                        .estimated_height
+                        .store(est_h, Ordering::Relaxed);
+                    if est_h >= MAX_STITCH_HEIGHT || frames.len() >= 80 {
+                        reason = "max_height".to_string();
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = worker_shared.last_error.lock() {
+                        *g = Some(e);
+                    }
+                    reason = "error".to_string();
+                    break;
+                }
+            }
+        }
+
+        if let Ok(mut g) = worker_shared.stopped_reason.lock() {
+            *g = reason;
+        }
+
+        match stitch_rgba_frames(&frames, max_ov) {
+            Ok((stitched, overlaps)) => {
+                match encode_png_data_url(stitched.width, stitched.height, &stitched.rgba) {
+                    Ok(data_url) => {
+                        if let Ok(mut g) = worker_shared.result.lock() {
+                            *g = Some(ScrollCaptureResult {
+                                data_url,
+                                width: stitched.width,
+                                height: stitched.height,
+                                frame_count: frames.len() as u32,
+                                overlaps,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = worker_shared.last_error.lock() {
+                            *g = Some(e);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Ok(mut g) = worker_shared.last_error.lock() {
+                    *g = Some(e);
+                }
+            }
+        }
+
+        worker_shared.running.store(false, Ordering::SeqCst);
+    });
+
+    if let Ok(mut guard) = scroll_slot().lock() {
+        *guard = Some(ActiveScrollSession {
+            shared: Arc::clone(&shared),
+            handle: Some(handle),
+        });
+    }
+
+    Ok(json!({
+        "ok": true,
+        "running": true,
+        "width": init_w,
+        "height": init_h,
+        "frameCount": 1
+    }))
+}
+
+fn scroll_status_json() -> Value {
+    let guard = match scroll_slot().lock() {
+        Ok(g) => g,
+        Err(_) => return json!({ "ok": true, "active": false, "running": false }),
+    };
+    let Some(sess) = guard.as_ref() else {
+        return json!({ "ok": true, "active": false, "running": false });
+    };
+    let running = sess.shared.running.load(Ordering::Relaxed);
+    let frame_count = sess.shared.frame_count.load(Ordering::Relaxed);
+    let estimated_height = sess.shared.estimated_height.load(Ordering::Relaxed);
+    let reason = sess
+        .shared
+        .stopped_reason
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let has_result = sess
+        .shared
+        .result
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    json!({
+        "ok": true,
+        "active": true,
+        "running": running,
+        "frameCount": frame_count,
+        "estimatedHeight": estimated_height,
+        "stoppedReason": reason,
+        "hasResult": has_result
+    })
+}
+
+fn build_scroll_hud_html() -> String {
+    r##"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<title>贴图置顶 ({width}×{height})</title>
+<title>自动滚动截屏</title>
 <style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  html, body {{ width: 100%; height: 100%; overflow: hidden; background: #111318; user-select: none; font-family: system-ui, -apple-system, sans-serif; }}
-  .wrap {{ position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; -webkit-app-region: drag; }}
-  img {{ max-width: 100%; max-height: 100%; object-fit: contain; display: block; pointer-events: none; }}
-  .bar {{ position: fixed; top: 8px; right: 8px; display: flex; gap: 6px; opacity: 0; transition: opacity 0.15s; -webkit-app-region: no-drag; }}
-  body:hover .bar {{ opacity: 1; }}
-  button {{ border: 1px solid rgba(255,255,255,0.2); background: rgba(15,18,24,0.88); color: #fff; font-size: 11px; padding: 4px 8px; border-radius: 6px; cursor: pointer; }}
-  button:hover {{ background: rgba(56,189,248,0.85); color: #0b0f17; }}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #12161f; color: #f1f5f9;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    user-select: none;
+  }
+  .hud {
+    width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 0 12px;
+    border: 1px solid rgba(56,189,248,0.45);
+    border-radius: 10px;
+    background: linear-gradient(180deg, #171c28 0%, #11151e 100%);
+    -webkit-app-region: drag;
+  }
+  .left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%; background: #38bdf8; flex-shrink: 0;
+    animation: pulse 1s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }
+  .meta { font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { color: #94a3b8; font-family: ui-monospace, Consolas, monospace; font-size: 11px; margin-left: 4px; }
+  .btn-stop {
+    -webkit-app-region: no-drag;
+    border: none; border-radius: 6px; padding: 6px 12px;
+    background: #ef4444; color: #ffffff; font-size: 12px; font-weight: 600;
+    cursor: pointer; flex-shrink: 0; transition: background 0.12s;
+  }
+  .btn-stop:hover { background: #dc2626; }
+  .btn-stop:disabled { opacity: 0.6; cursor: default; }
 </style>
 </head>
 <body>
-  <div class="wrap" title="滚轮调透明度 · 双击关闭">
-    <img id="img" src="{data_url}" alt="Pinned Screenshot" />
-  </div>
-  <div class="bar">
-    <button id="copyBtn">复制</button>
-    <button id="closeBtn">关闭</button>
+  <div class="hud">
+    <div class="left">
+      <span class="dot" id="dot"></span>
+      <span class="meta" id="statusText">自动向下滚动截屏中… <span class="sub" id="metrics">1 帧</span></span>
+    </div>
+    <button class="btn-stop" id="btnStop">停止并标注</button>
   </div>
   <script>
-    var opacity = 1;
-    window.addEventListener('wheel', function(e) {{
-      e.preventDefault();
-      opacity = Math.max(0.25, Math.min(1, opacity + (e.deltaY < 0 ? 0.08 : -0.08)));
-      document.getElementById('img').style.opacity = String(opacity);
-    }}, {{ passive: false }});
-    document.body.addEventListener('dblclick', function() {{ window.close(); }});
-    window.addEventListener('keydown', function(e) {{ if (e.key === 'Escape') window.close(); }});
-    document.getElementById('closeBtn').addEventListener('click', function() {{ window.close(); }});
-    document.getElementById('copyBtn').addEventListener('click', function() {{
-      if (window.obox && window.obox.env && window.obox.env.clipboard && window.obox.env.clipboard.writeImage) {{
-        window.obox.env.clipboard.writeImage(document.getElementById('img').src);
-      }}
-    }});
+    var finishing = false;
+    var pollTimer = null;
+
+    async function execCmd(cmd, arg) {
+      if (window.obox && window.obox.commands && window.obox.commands.executeCommand) {
+        return arg === undefined
+          ? window.obox.commands.executeCommand(cmd)
+          : window.obox.commands.executeCommand(cmd, arg);
+      }
+      return null;
+    }
+
+    async function finishScroll() {
+      if (finishing) return;
+      finishing = true;
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      var btn = document.getElementById('btnStop');
+      btn.disabled = true;
+      btn.textContent = '拼接中…';
+      document.getElementById('statusText').textContent = '正在拼接长图并打开标注蒙版…';
+      try {
+        await execCmd('screenshots.finishScrollAndAnnotate');
+      } catch (e) {}
+      window.close();
+    }
+
+    document.getElementById('btnStop').addEventListener('click', finishScroll);
+    window.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' || e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault();
+        finishScroll();
+      }
+    });
+
+    pollTimer = setInterval(async function() {
+      if (finishing) return;
+      try {
+        var st = await execCmd('screenshots.scrollStatus');
+        if (!st || !st.active) {
+          finishScroll();
+          return;
+        }
+        document.getElementById('metrics').textContent =
+          (st.frameCount || 1) + ' 帧 · ' + (st.estimatedHeight || 0) + 'px';
+        if (!st.running) {
+          finishScroll();
+        }
+      } catch (e) {}
+    }, 260);
   </script>
 </body>
-</html>"#
-    )
+</html>"##.to_string()
+}
+
+// ============================================================================
+// Floating Pin-to-Top & Scroll Region Mask Interactive Annotation Window
+// ============================================================================
+
+fn build_interactive_image_window_html(
+    data_url: &str,
+    width: u32,
+    height: u32,
+    is_scroll_mask: bool,
+) -> String {
+    let template = r##"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>__TITLE__</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0d1017; color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    user-select: none;
+  }
+  .root {
+    display: flex; flex-direction: column; width: 100%; height: 100%;
+    border: 1.5px solid __BORDER_COLOR__;
+    border-radius: 6px; overflow: hidden; background: #0d1017;
+  }
+  .top-strip {
+    height: 30px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 0 8px; background: #141923; border-bottom: 1px solid rgba(255,255,255,0.1);
+    -webkit-app-region: drag; font-size: 11px;
+  }
+  .strip-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .strip-title { font-weight: 600; color: #f8fafc; white-space: nowrap; }
+  .strip-dim { color: #94a3b8; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+  .strip-actions { display: flex; align-items: center; gap: 4px; -webkit-app-region: no-drag; }
+  .sbtn {
+    border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06);
+    color: #e2e8f0; font-size: 11px; padding: 2px 7px; height: 22px;
+    border-radius: 4px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px;
+  }
+  .sbtn:hover { background: rgba(255,255,255,0.14); color: #fff; }
+  .sbtn.primary { background: #10b981; border-color: #10b981; color: #052e16; font-weight: 600; }
+  .sbtn.primary:hover { background: #34d399; }
+  .sbtn.accent { background: #38bdf8; border-color: #38bdf8; color: #082f49; font-weight: 600; }
+  .sbtn.accent:hover { background: #7dd3fc; }
+  .sbtn.danger:hover { background: rgba(239,68,68,0.28); border-color: rgba(239,68,68,0.5); color: #fecaca; }
+
+  .toolbar-wrap {
+    flex-shrink: 0; background: #151a24; border-bottom: 1px solid rgba(255,255,255,0.12);
+    padding: 5px 8px; display: none; flex-direction: column; gap: 5px;
+    -webkit-app-region: no-drag;
+  }
+  .toolbar-wrap.visible { display: flex; }
+  .tool-row { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
+  .style-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 11px; color: #cbd5e1; }
+  .tbtn {
+    border: 1px solid transparent; background: transparent; color: #cbd5e1;
+    height: 24px; padding: 0 7px; border-radius: 4px; font-size: 11px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .tbtn:hover { background: rgba(255,255,255,0.1); color: #fff; }
+  .tbtn.active { background: #38bdf8; color: #082f49; font-weight: 600; }
+  .tbtn:disabled { opacity: 0.35; pointer-events: none; }
+  .sep { width: 1px; height: 15px; background: rgba(255,255,255,0.15); margin: 0 2px; }
+  .ctl { display: inline-flex; align-items: center; gap: 4px; }
+  .color-chip {
+    position: relative; width: 18px; height: 18px; border-radius: 4px;
+    border: 1px solid rgba(255,255,255,0.35); overflow: hidden; cursor: pointer; display: inline-block;
+  }
+  .color-chip input[type="color"] {
+    position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer;
+  }
+  select, input[type="text"] {
+    height: 22px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.2);
+    background: #0b0e14; color: #f8fafc; font-size: 11px; padding: 0 5px; outline: none;
+  }
+  input[type="range"] { width: 68px; accent-color: #38bdf8; cursor: pointer; }
+
+  .viewport {
+    position: relative; flex: 1; overflow: auto;
+    display: flex; align-items: flex-start; justify-content: center;
+    background: #0a0d13;
+  }
+  .viewport.pin-center { align-items: center; }
+  .canvas-holder {
+    position: relative; flex-shrink: 0; line-height: 0;
+  }
+  #mainCanvas {
+    display: block; transform-origin: 0 0;
+  }
+
+  .inline-pop {
+    position: fixed; z-index: 40; display: none; align-items: center; gap: 4px;
+    padding: 4px 6px; border-radius: 6px;
+    border: 1px solid rgba(56,189,248,0.7); background: #111622;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.55);
+  }
+  .inline-pop input { width: 180px; height: 26px; font-size: 13px; }
+
+  .modal-bg {
+    position: fixed; inset: 0; z-index: 60; display: none;
+    align-items: center; justify-content: center;
+    background: rgba(0,0,0,0.52);
+  }
+  .modal-bg.open { display: flex; }
+  .modal-card {
+    width: 300px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.16);
+    background: #161b26; padding: 14px; color: #f8fafc;
+    box-shadow: 0 20px 45px rgba(0,0,0,0.6);
+  }
+  .modal-title { font-size: 13px; font-weight: 600; }
+  .modal-desc { margin-top: 6px; font-size: 11.5px; color: #cbd5e1; line-height: 1.5; }
+  .modal-actions { margin-top: 12px; display: flex; justify-content: flex-end; gap: 6px; }
+
+  .toast {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    z-index: 50; padding: 5px 12px; border-radius: 6px;
+    background: rgba(15,23,42,0.92); border: 1px solid rgba(255,255,255,0.18);
+    color: #f8fafc; font-size: 11.5px; pointer-events: none;
+    opacity: 0; transition: opacity 0.16s;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="root">
+    <div class="top-strip">
+      <div class="strip-left">
+        <span class="strip-title" id="modeTitle">__HEADER_TITLE__</span>
+        <span class="strip-dim">__IMG_W__×__IMG_H__</span>
+        <span class="strip-dim" id="zoomBadge">100%</span>
+      </div>
+      <div class="strip-actions">
+        <button class="sbtn" id="btnZoomOut" title="缩小">−</button>
+        <button class="sbtn" id="btnZoomFit" title="自适应窗口缩放">适应</button>
+        <button class="sbtn" id="btnZoom100" title="原始大小 100%">1:1</button>
+        <button class="sbtn" id="btnZoomIn" title="放大">+</button>
+        <button class="sbtn accent" id="btnToggleToolbar" title="右键图片也可唤出/隐藏标注工具栏">标注</button>
+        <button class="sbtn" id="btnPinOut" title="置顶贴图" style="display:__PIN_BTN_DISPLAY__;">贴图</button>
+        <button class="sbtn" id="btnSaveOut" title="保存图片">保存</button>
+        <button class="sbtn primary" id="btnCopyOut" title="复制图片 (Ctrl+C)">复制</button>
+        <button class="sbtn danger" id="btnCloseWin" title="关闭 (Esc)">×</button>
+      </div>
+    </div>
+
+    <div class="toolbar-wrap __TOOLBAR_INIT_CLASS__" id="toolbarWrap">
+      <div class="tool-row" id="toolButtons">
+        <button class="tbtn" data-tool="rect" title="矩形">矩形</button>
+        <button class="tbtn" data-tool="roundRect" title="圆角矩形">圆角</button>
+        <button class="tbtn" data-tool="ellipse" title="圆形/椭圆">圆形</button>
+        <button class="tbtn" data-tool="arrow" title="箭头">箭头</button>
+        <button class="tbtn" data-tool="line" title="直线">直线</button>
+        <button class="tbtn" data-tool="pen" title="画笔">画笔</button>
+        <button class="tbtn" data-tool="highlighter" title="荧光笔">荧光</button>
+        <button class="tbtn" data-tool="blur" title="模糊（不显示文字）">模糊</button>
+        <button class="tbtn" data-tool="mosaic" title="马赛克">马赛克</button>
+        <button class="tbtn" data-tool="cover" title="纯色遮挡">遮挡</button>
+        <button class="tbtn" data-tool="step" title="标数字（自动累加）">①标号</button>
+        <button class="tbtn" data-tool="text" title="文本标注">文本</button>
+        <button class="tbtn" data-tool="eraser" id="btnEraserTool" title="橡皮擦（支持局部擦除形状/笔画；双击清空所有标注）">橡皮擦</button>
+        <button class="tbtn" data-tool="select" title="移动/选中标注">移动</button>
+        <span class="sep"></span>
+        <button class="tbtn" id="btnUndo" disabled title="撤销 (Ctrl+Z)">撤销</button>
+        <button class="tbtn" id="btnRedo" disabled title="重做 (Ctrl+Y)">重做</button>
+        <button class="tbtn" id="btnClearAll" disabled title="清空所有标注">清空</button>
+      </div>
+      <div class="style-row" id="styleBar">
+        <label class="ctl" id="ctlStrokeWidth">线宽
+          <select id="selStrokeWidth">
+            <option value="2">细 2px</option>
+            <option value="4" selected>中 4px</option>
+            <option value="7">粗 7px</option>
+            <option value="10">特粗 10px</option>
+          </select>
+        </label>
+        <label class="ctl" id="ctlMainColor">
+          <span id="lblMainColor">颜色</span>
+          <span class="color-chip" id="chipMainColor" style="background:#ef4444;">
+            <input type="color" id="inpMainColor" value="#ef4444" />
+          </span>
+        </label>
+        <label class="ctl" id="ctlShapeFill" style="display:none;">
+          背景色
+          <span class="color-chip" id="chipShapeFill" style="background:#38bdf8;">
+            <input type="color" id="inpShapeFill" value="#38bdf8" />
+          </span>
+          透明度
+          <input type="range" id="rngShapeOpacity" min="0" max="100" value="0" />
+          <span id="lblShapeOpacity">0%</span>
+        </label>
+        <span class="ctl" id="ctlTextProps" style="display:none;">
+          <select id="selFontFamily">
+            <option value='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'>系统默认</option>
+            <option value='"Microsoft YaHei", "PingFang SC", sans-serif'>微软雅黑</option>
+            <option value='Georgia, "Songti SC", "SimSun", serif'>衬线宋体</option>
+            <option value='"KaiTi", "STKaiti", serif'>楷体</option>
+            <option value='ui-monospace, SFMono-Regular, Consolas, monospace'>等宽代码</option>
+          </select>
+          <select id="selFontSize">
+            <option value="14">14px</option>
+            <option value="18">18px</option>
+            <option value="22" selected>22px</option>
+            <option value="28">28px</option>
+            <option value="36">36px</option>
+            <option value="48">48px</option>
+            <option value="64">64px</option>
+          </select>
+          背景
+          <span class="color-chip" id="chipTextBg" style="background:#0f172a;">
+            <input type="color" id="inpTextBg" value="#0f172a" />
+          </span>
+          <input type="range" id="rngTextBgOpacity" min="0" max="100" value="0" />
+          <span id="lblTextBgOpacity">0%</span>
+        </span>
+        <label class="ctl" id="ctlBlurStrength" style="display:none;">
+          强度 <input type="range" id="rngBlurStrength" min="6" max="32" value="14" />
+          <span id="lblBlurStrength">14</span>
+        </label>
+        <span class="ctl" id="ctlStepNext" style="display:none;">
+          标号 <input type="text" id="inpStepVal" value="1" style="width:52px; text-align:center;" />
+          <button class="sbtn" id="btnStepReset">重置1</button>
+        </span>
+        <span class="ctl" id="ctlEraserSize" style="display:none;">
+          橡皮大小 <input type="range" id="rngEraserSize" min="8" max="64" value="24" />
+          <span id="lblEraserSize">24px</span>
+          <span style="color:#94a3b8;">· 双击橡皮擦清空全部</span>
+        </span>
+      </div>
+    </div>
+
+    <div class="viewport __VIEWPORT_CLASS__" id="viewport">
+      <div class="canvas-holder" id="canvasHolder">
+        <canvas id="mainCanvas"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <div class="inline-pop" id="inlinePop">
+    <input type="text" id="inlineInput" placeholder="输入标注文字，回车确认" />
+    <button class="sbtn primary" id="inlineOk">确定</button>
+    <button class="sbtn" id="inlineCancel">取消</button>
+  </div>
+
+  <div class="modal-bg" id="clearModal">
+    <div class="modal-card">
+      <div class="modal-title">确认清空所有标注？</div>
+      <div class="modal-desc" id="clearModalDesc">清空后可通过 Ctrl+Z 撤销恢复。</div>
+      <div class="modal-actions">
+        <button class="sbtn" id="btnClearCancel">取消</button>
+        <button class="sbtn danger" id="btnClearConfirm" style="background:#ef4444;border-color:#ef4444;color:#fff;font-weight:600;">确认清空</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+  (function() {
+    var IS_SCROLL_MASK = __IS_SCROLL_MASK__;
+    var IMG_DATA_URL = "__DATA_URL__";
+    var IMG_W = __IMG_W__;
+    var IMG_H = __IMG_H__;
+
+    var canvas = document.getElementById('mainCanvas');
+    var ctx = canvas.getContext('2d');
+    var viewport = document.getElementById('viewport');
+    var holder = document.getElementById('canvasHolder');
+    var toolbarWrap = document.getElementById('toolbarWrap');
+
+    var baseImg = new Image();
+    var baseCanvas = document.createElement('canvas');
+    var annotLayer = document.createElement('canvas');
+
+    var state = {
+      zoom: 1,
+      opacity: 1,
+      tool: null,
+      color: '#ef4444',
+      coverColor: '#0f172a',
+      strokeWidth: 4,
+      fillColor: '#38bdf8',
+      fillOpacity: 0,
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+      fontSize: 22,
+      textBgColor: '#0f172a',
+      textBgOpacity: 0,
+      blurStrength: 14,
+      eraserSize: 24,
+      stepValue: '1',
+      annotations: [],
+      redoStack: [],
+      draft: null,
+      selectedId: null,
+      dragMove: null,
+      cursorPt: null,
+      inlineState: null
+    };
+
+    function showToast(msg) {
+      var el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(el._t);
+      el._t = setTimeout(function() { el.classList.remove('show'); }, 2000);
+    }
+
+    async function execCmd(cmd, arg) {
+      if (window.obox && window.obox.commands && window.obox.commands.executeCommand) {
+        return arg === undefined
+          ? window.obox.commands.executeCommand(cmd)
+          : window.obox.commands.executeCommand(cmd, arg);
+      }
+      return null;
+    }
+
+    function computeInitialZoom() {
+      var vw = Math.max(120, viewport.clientWidth - 8);
+      var vh = Math.max(120, viewport.clientHeight - 8);
+      if (IS_SCROLL_MASK) {
+        // In scroll mask mode, fit width to selected region so user scrolls up & down naturally
+        return Math.min(1, vw / Math.max(1, IMG_W));
+      }
+      // In Pin mode, auto-scale long scrolling images & oversized captures to fit screen cleanly
+      return Math.min(1, vw / Math.max(1, IMG_W), vh / Math.max(1, IMG_H));
+    }
+
+    function applyZoom(z) {
+      state.zoom = Math.max(0.12, Math.min(4.0, z));
+      var dw = Math.max(1, Math.round(IMG_W * state.zoom));
+      var dh = Math.max(1, Math.round(IMG_H * state.zoom));
+      canvas.style.width = dw + 'px';
+      canvas.style.height = dh + 'px';
+      holder.style.width = dw + 'px';
+      holder.style.height = dh + 'px';
+      document.getElementById('zoomBadge').textContent = Math.round(state.zoom * 100) + '%';
+      if (!IS_SCROLL_MASK) {
+        viewport.classList.toggle('pin-center', dh <= viewport.clientHeight);
+      }
+    }
+
+    function drawRoundRect(c, x, y, w, h, r) {
+      var rx = w < 0 ? x + w : x;
+      var ry = h < 0 ? y + h : y;
+      var rw = Math.abs(w);
+      var rh = Math.abs(h);
+      var rad = Math.max(0, Math.min(r, rw / 2, rh / 2));
+      c.beginPath();
+      c.moveTo(rx + rad, ry);
+      c.lineTo(rx + rw - rad, ry);
+      c.quadraticCurveTo(rx + rw, ry, rx + rw, ry + rad);
+      c.lineTo(rx + rw, ry + rh - rad);
+      c.quadraticCurveTo(rx + rw, ry + rh, rx + rw - rad, ry + rh);
+      c.lineTo(rx + rad, ry + rh);
+      c.quadraticCurveTo(rx, ry + rh, rx, ry + rh - rad);
+      c.lineTo(rx, ry + rad);
+      c.quadraticCurveTo(rx, ry, rx + rad, ry);
+      c.closePath();
+    }
+
+    function applyEffectRegion(targetCtx, ann) {
+      var rx = Math.max(0, Math.round(Math.min(ann.x1, ann.x2)));
+      var ry = Math.max(0, Math.round(Math.min(ann.y1, ann.y2)));
+      var rw = Math.min(IMG_W - rx, Math.round(Math.abs(ann.x2 - ann.x1)));
+      var rh = Math.min(IMG_H - ry, Math.round(Math.abs(ann.y2 - ann.y1)));
+      if (rw < 2 || rh < 2) return;
+
+      if (ann.type === 'blur') {
+        targetCtx.save();
+        targetCtx.beginPath();
+        targetCtx.rect(rx, ry, rw, rh);
+        targetCtx.clip();
+        targetCtx.filter = 'blur(' + Math.max(4, Math.round((ann.strength || 14) * 0.7)) + 'px)';
+        targetCtx.drawImage(baseCanvas, 0, 0);
+        targetCtx.filter = 'none';
+        targetCtx.restore();
+      } else if (ann.type === 'mosaic') {
+        var block = Math.max(6, Math.round(ann.strength || 14));
+        var imgData = baseCanvas.getContext('2d').getImageData(rx, ry, rw, rh);
+        var d = imgData.data;
+        for (var by = 0; by < rh; by += block) {
+          for (var bx = 0; bx < rw; bx += block) {
+            var bw = Math.min(block, rw - bx);
+            var bh = Math.min(block, rh - by);
+            var rSum = 0, gSum = 0, bSum = 0, cnt = 0;
+            for (var py = by; py < by + bh; py++) {
+              for (var px = bx; px < bx + bw; px++) {
+                var off = (py * rw + px) * 4;
+                rSum += d[off]; gSum += d[off + 1]; bSum += d[off + 2]; cnt++;
+              }
+            }
+            if (cnt > 0) {
+              targetCtx.fillStyle = 'rgb(' + Math.round(rSum / cnt) + ',' + Math.round(gSum / cnt) + ',' + Math.round(bSum / cnt) + ')';
+              targetCtx.fillRect(rx + bx, ry + by, bw, bh);
+            }
+          }
+        }
+      }
+    }
+
+    function drawRasterAnn(c, ann) {
+      c.save();
+      c.strokeStyle = ann.color;
+      c.fillStyle = ann.color;
+      c.lineWidth = ann.strokeWidth;
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+
+      if (ann.type === 'eraser') {
+        var pts = ann.points || [];
+        if (pts.length > 0) {
+          c.globalCompositeOperation = 'destination-out';
+          c.strokeStyle = 'rgba(0,0,0,1)';
+          c.fillStyle = 'rgba(0,0,0,1)';
+          c.lineWidth = Math.max(4, ann.strokeWidth);
+          if (pts.length === 1) {
+            c.beginPath();
+            c.arc(pts[0].x, pts[0].y, Math.max(2, ann.strokeWidth / 2), 0, Math.PI * 2);
+            c.fill();
+          } else {
+            c.beginPath();
+            c.moveTo(pts[0].x, pts[0].y);
+            for (var i = 1; i < pts.length; i++) c.lineTo(pts[i].x, pts[i].y);
+            c.stroke();
+          }
+        }
+        c.restore();
+        return;
+      }
+
+      if (ann.type === 'rect') {
+        var w = ann.x2 - ann.x1, h = ann.y2 - ann.y1;
+        if (ann.fillOpacity > 0 && ann.fillColor) {
+          c.save();
+          c.globalAlpha = ann.fillOpacity;
+          c.fillStyle = ann.fillColor;
+          c.fillRect(ann.x1, ann.y1, w, h);
+          c.restore();
+        }
+        c.strokeRect(ann.x1, ann.y1, w, h);
+      } else if (ann.type === 'roundRect') {
+        var w2 = ann.x2 - ann.x1, h2 = ann.y2 - ann.y1;
+        var rad = Math.min(24, Math.max(8, Math.min(Math.abs(w2), Math.abs(h2)) * 0.22));
+        drawRoundRect(c, ann.x1, ann.y1, w2, h2, rad);
+        if (ann.fillOpacity > 0 && ann.fillColor) {
+          c.save();
+          c.globalAlpha = ann.fillOpacity;
+          c.fillStyle = ann.fillColor;
+          c.fill();
+          c.restore();
+        }
+        c.stroke();
+      } else if (ann.type === 'ellipse') {
+        var cx = (ann.x1 + ann.x2) / 2, cy = (ann.y1 + ann.y2) / 2;
+        var rx = Math.abs(ann.x2 - ann.x1) / 2, ry = Math.abs(ann.y2 - ann.y1) / 2;
+        if (rx >= 0.5 && ry >= 0.5) {
+          c.beginPath();
+          c.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+          if (ann.fillOpacity > 0 && ann.fillColor) {
+            c.save();
+            c.globalAlpha = ann.fillOpacity;
+            c.fillStyle = ann.fillColor;
+            c.fill();
+            c.restore();
+          }
+          c.stroke();
+        }
+      } else if (ann.type === 'line') {
+        c.beginPath(); c.moveTo(ann.x1, ann.y1); c.lineTo(ann.x2, ann.y2); c.stroke();
+      } else if (ann.type === 'arrow') {
+        var head = Math.max(14, ann.strokeWidth * 4.2);
+        var ang = Math.atan2(ann.y2 - ann.y1, ann.x2 - ann.x1);
+        c.beginPath();
+        c.moveTo(ann.x1, ann.y1);
+        c.lineTo(ann.x2 - head * 0.65 * Math.cos(ang), ann.y2 - head * 0.65 * Math.sin(ang));
+        c.stroke();
+        c.beginPath();
+        c.moveTo(ann.x2, ann.y2);
+        c.lineTo(ann.x2 - head * Math.cos(ang - Math.PI / 6.5), ann.y2 - head * Math.sin(ang - Math.PI / 6.5));
+        c.lineTo(ann.x2 - head * Math.cos(ang + Math.PI / 6.5), ann.y2 - head * Math.sin(ang + Math.PI / 6.5));
+        c.closePath(); c.fill();
+      } else if (ann.type === 'pen' || ann.type === 'highlighter') {
+        var pts2 = ann.points || [];
+        if (pts2.length > 1) {
+          if (ann.type === 'highlighter') {
+            c.globalAlpha = 0.36;
+            c.lineWidth = Math.max(14, ann.strokeWidth * 4);
+          }
+          c.beginPath();
+          c.moveTo(pts2[0].x, pts2[0].y);
+          for (var j = 1; j < pts2.length; j++) c.lineTo(pts2[j].x, pts2[j].y);
+          c.stroke();
+        }
+      } else if (ann.type === 'cover') {
+        c.fillStyle = ann.color;
+        c.fillRect(Math.min(ann.x1, ann.x2), Math.min(ann.y1, ann.y2), Math.abs(ann.x2 - ann.x1), Math.abs(ann.y2 - ann.y1));
+      } else if (ann.type === 'step') {
+        var lbl = ann.label || '1';
+        var radius = Math.max(14, ann.strokeWidth * 3 + 8);
+        var fz = Math.round(radius * 1.05);
+        c.font = '700 ' + fz + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif';
+        var tw = c.measureText(lbl).width;
+        var pillW = tw > radius * 1.32 ? Math.ceil(tw + radius * 1.15) : radius * 2;
+        if (pillW <= radius * 2 + 0.5) {
+          c.beginPath(); c.arc(ann.x1, ann.y1, radius, 0, Math.PI * 2); c.fill();
+          c.lineWidth = 2; c.strokeStyle = '#ffffff'; c.stroke();
+        } else {
+          drawRoundRect(c, ann.x1 - pillW / 2, ann.y1 - radius, pillW, radius * 2, radius);
+          c.fill(); c.lineWidth = 2; c.strokeStyle = '#ffffff'; c.stroke();
+        }
+        c.fillStyle = '#ffffff';
+        c.textAlign = 'center'; c.textBaseline = 'middle';
+        c.fillText(lbl, ann.x1, ann.y1 + 0.5);
+      } else if (ann.type === 'text') {
+        var fsz = ann.fontSize || 22;
+        var ff = ann.fontFamily || state.fontFamily;
+        c.font = '600 ' + fsz + 'px ' + ff;
+        c.textBaseline = 'top';
+        var txt = ann.text || '';
+        if (ann.textBgOpacity > 0 && ann.textBgColor && txt) {
+          var px = Math.max(5, Math.round(fsz * 0.28));
+          var py = Math.max(3, Math.round(fsz * 0.16));
+          var tw2 = c.measureText(txt).width;
+          c.save();
+          c.globalAlpha = ann.textBgOpacity;
+          c.fillStyle = ann.textBgColor;
+          drawRoundRect(c, ann.x1 - px, ann.y1 - py, tw2 + px * 2, fsz * 1.2 + py * 2, 5);
+          c.fill();
+          c.restore();
+        }
+        c.fillStyle = ann.color;
+        c.fillText(txt, ann.x1, ann.y1);
+      }
+      c.restore();
+    }
+
+    function render(forExport) {
+      if (!baseCanvas.width) return;
+      ctx.clearRect(0, 0, IMG_W, IMG_H);
+      ctx.drawImage(baseCanvas, 0, 0);
+
+      var all = state.draft ? state.annotations.concat([state.draft]) : state.annotations;
+
+      // 1. Blur / Mosaic effects directly onto image pixels (no text labels!)
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].type === 'blur' || all[i].type === 'mosaic') {
+          applyEffectRegion(ctx, all[i]);
+        }
+      }
+
+      // 2. Raster annotations + partial eraser strokes on dedicated offscreen layer
+      var lctx = annotLayer.getContext('2d');
+      lctx.clearRect(0, 0, IMG_W, IMG_H);
+      for (var j = 0; j < all.length; j++) {
+        if (all[j].type !== 'blur' && all[j].type !== 'mosaic') {
+          drawRasterAnn(lctx, all[j]);
+        }
+      }
+      ctx.drawImage(annotLayer, 0, 0);
+
+      // 3. Live eraser cursor preview ring
+      if (!forExport && state.tool === 'eraser' && state.cursorPt) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(state.cursorPt.x, state.cursorPt.y, Math.max(3, state.eraserSize / 2), 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255,255,255,0.16)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+        ctx.lineWidth = Math.max(1, 1.5 / state.zoom);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      document.getElementById('btnUndo').disabled = state.annotations.length === 0;
+      document.getElementById('btnRedo').disabled = state.redoStack.length === 0;
+      document.getElementById('btnClearAll').disabled = state.annotations.length === 0;
+    }
+
+    function advanceStep(v) {
+      var t = String(v || '').trim();
+      if (/^\d+$/.test(t)) return String(Number(t) + 1);
+      return t || '1';
+    }
+
+    function syncStyleBar() {
+      var t = state.tool;
+      var isShape = t === 'rect' || t === 'roundRect' || t === 'ellipse';
+      var isText = t === 'text';
+      var isBlur = t === 'blur' || t === 'mosaic';
+      var isEraser = t === 'eraser';
+      var isStep = t === 'step';
+
+      document.getElementById('ctlStrokeWidth').style.display = (isText || isEraser || isBlur) ? 'none' : 'inline-flex';
+      document.getElementById('ctlMainColor').style.display = (isBlur || isEraser) ? 'none' : 'inline-flex';
+      document.getElementById('lblMainColor').textContent = t === 'cover' ? '遮挡色' : isText ? '文字色' : '颜色';
+      var mainCol = t === 'cover' ? state.coverColor : state.color;
+      document.getElementById('inpMainColor').value = mainCol;
+      document.getElementById('chipMainColor').style.background = mainCol;
+
+      document.getElementById('ctlShapeFill').style.display = isShape ? 'inline-flex' : 'none';
+      document.getElementById('ctlTextProps').style.display = isText ? 'inline-flex' : 'none';
+      document.getElementById('ctlBlurStrength').style.display = isBlur ? 'inline-flex' : 'none';
+      document.getElementById('ctlStepNext').style.display = isStep ? 'inline-flex' : 'none';
+      document.getElementById('ctlEraserSize').style.display = isEraser ? 'inline-flex' : 'none';
+
+      var btns = document.querySelectorAll('#toolButtons .tbtn[data-tool]');
+      btns.forEach(function(b) {
+        b.classList.toggle('active', b.getAttribute('data-tool') === t);
+      });
+      canvas.style.cursor = isEraser ? 'none' : isText ? 'text' : t === 'select' ? 'move' : t ? 'crosshair' : 'default';
+    }
+
+    function setTool(t) {
+      state.tool = state.tool === t ? null : t;
+      syncStyleBar();
+      render(false);
+    }
+
+    function canvasPt(ev) {
+      var rect = canvas.getBoundingClientRect();
+      return {
+        x: (ev.clientX - rect.left) * (IMG_W / Math.max(1, rect.width)),
+        y: (ev.clientY - rect.top) * (IMG_H / Math.max(1, rect.height))
+      };
+    }
+
+    function hitTest(pt) {
+      for (var i = state.annotations.length - 1; i >= 0; i--) {
+        var a = state.annotations[i];
+        if (a.type === 'eraser') continue;
+        if (a.type === 'step') {
+          if (Math.hypot(pt.x - a.x1, pt.y - a.y1) <= Math.max(20, a.strokeWidth * 3 + 12)) return a;
+        } else if (a.type === 'text') {
+          var fsz = a.fontSize || 22;
+          if (pt.x >= a.x1 - 8 && pt.x <= a.x1 + Math.max(60, (a.text || '').length * fsz) && pt.y >= a.y1 - 8 && pt.y <= a.y1 + fsz * 1.4) return a;
+        } else if (a.points && a.points.length) {
+          for (var k = 0; k < a.points.length; k++) {
+            if (Math.hypot(pt.x - a.points[k].x, pt.y - a.points[k].y) <= Math.max(12, a.strokeWidth + 6)) return a;
+          }
+        } else {
+          var x0 = Math.min(a.x1, a.x2) - 8, x1 = Math.max(a.x1, a.x2) + 8;
+          var y0 = Math.min(a.y1, a.y2) - 8, y1 = Math.max(a.y1, a.y2) + 8;
+          if (pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1) return a;
+        }
+      }
+      return null;
+    }
+
+    function translateAnn(a, dx, dy) {
+      if (a.points) {
+        for (var i = 0; i < a.points.length; i++) { a.points[i].x += dx; a.points[i].y += dy; }
+      } else {
+        a.x1 += dx; a.y1 += dy; a.x2 += dx; a.y2 += dy;
+      }
+    }
+
+    function openInline(mode, pt, screenX, screenY, initialVal, targetAnn) {
+      state.inlineState = { mode: mode, pt: pt, target: targetAnn || null };
+      var pop = document.getElementById('inlinePop');
+      var inp = document.getElementById('inlineInput');
+      pop.style.display = 'flex';
+      pop.style.left = Math.max(8, Math.min(window.innerWidth - 280, Math.round(screenX))) + 'px';
+      pop.style.top = Math.max(8, Math.min(window.innerHeight - 48, Math.round(screenY))) + 'px';
+      inp.value = initialVal || '';
+      inp.placeholder = mode === 'edit-step' ? '输入标号或文字' : '输入标注文字，回车确认';
+      inp.focus();
+      inp.select();
+    }
+
+    function commitInline() {
+      var st = state.inlineState;
+      document.getElementById('inlinePop').style.display = 'none';
+      state.inlineState = null;
+      if (!st) return;
+      var val = document.getElementById('inlineInput').value.trim();
+      if (!val) return;
+      if (st.mode === 'new-text') {
+        state.annotations.push({
+          id: 'a-' + Date.now(),
+          type: 'text',
+          color: state.color,
+          strokeWidth: state.strokeWidth,
+          x1: st.pt.x, y1: st.pt.y, x2: st.pt.x, y2: st.pt.y,
+          text: val,
+          fontFamily: state.fontFamily,
+          fontSize: state.fontSize,
+          textBgColor: state.textBgColor,
+          textBgOpacity: state.textBgOpacity
+        });
+        state.redoStack = [];
+      } else if (st.mode === 'edit-text' && st.target) {
+        st.target.text = val;
+        state.redoStack = [];
+      } else if (st.mode === 'edit-step' && st.target) {
+        st.target.label = val;
+        state.redoStack = [];
+      }
+      render(false);
+    }
+
+    function openClearConfirm() {
+      if (state.annotations.length === 0) return;
+      document.getElementById('clearModalDesc').textContent =
+        '当前共有 ' + state.annotations.length + ' 项标注，清空后可通过 Ctrl+Z 撤销恢复。';
+      document.getElementById('clearModal').classList.add('open');
+    }
+
+    function flattenPng() {
+      render(true);
+      var out = canvas.toDataURL('image/png');
+      render(false);
+      return out;
+    }
+
+    // Wire toolbar controls
+    document.querySelectorAll('#toolButtons .tbtn[data-tool]').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        setTool(btn.getAttribute('data-tool'));
+      });
+    });
+    document.getElementById('btnEraserTool').addEventListener('dblclick', function(e) {
+      e.stopPropagation();
+      openClearConfirm();
+    });
+    document.getElementById('btnUndo').addEventListener('click', function() {
+      if (state.annotations.length === 0) return;
+      state.redoStack.push(state.annotations.slice());
+      state.annotations.pop();
+      render(false);
+    });
+    document.getElementById('btnRedo').addEventListener('click', function() {
+      if (state.redoStack.length === 0) return;
+      state.annotations = state.redoStack.pop();
+      render(false);
+    });
+    document.getElementById('btnClearAll').addEventListener('click', openClearConfirm);
+    document.getElementById('btnClearCancel').addEventListener('click', function() {
+      document.getElementById('clearModal').classList.remove('open');
+    });
+    document.getElementById('btnClearConfirm').addEventListener('click', function() {
+      state.redoStack.push(state.annotations.slice());
+      state.annotations = [];
+      state.stepValue = '1';
+      document.getElementById('inpStepVal').value = '1';
+      document.getElementById('clearModal').classList.remove('open');
+      render(false);
+    });
+
+    document.getElementById('selStrokeWidth').addEventListener('change', function(e) {
+      state.strokeWidth = Number(e.target.value) || 4;
+    });
+    document.getElementById('inpMainColor').addEventListener('input', function(e) {
+      var v = e.target.value;
+      if (state.tool === 'cover') state.coverColor = v;
+      else state.color = v;
+      document.getElementById('chipMainColor').style.background = v;
+    });
+    document.getElementById('inpShapeFill').addEventListener('input', function(e) {
+      state.fillColor = e.target.value;
+      document.getElementById('chipShapeFill').style.background = e.target.value;
+      if (state.fillOpacity === 0) {
+        state.fillOpacity = 0.35;
+        document.getElementById('rngShapeOpacity').value = '35';
+        document.getElementById('lblShapeOpacity').textContent = '35%';
+      }
+    });
+    document.getElementById('rngShapeOpacity').addEventListener('input', function(e) {
+      var pct = Number(e.target.value) || 0;
+      state.fillOpacity = pct / 100;
+      document.getElementById('lblShapeOpacity').textContent = pct + '%';
+    });
+    document.getElementById('selFontFamily').addEventListener('change', function(e) {
+      state.fontFamily = e.target.value;
+    });
+    document.getElementById('selFontSize').addEventListener('change', function(e) {
+      state.fontSize = Number(e.target.value) || 22;
+    });
+    document.getElementById('inpTextBg').addEventListener('input', function(e) {
+      state.textBgColor = e.target.value;
+      document.getElementById('chipTextBg').style.background = e.target.value;
+      if (state.textBgOpacity === 0) {
+        state.textBgOpacity = 0.75;
+        document.getElementById('rngTextBgOpacity').value = '75';
+        document.getElementById('lblTextBgOpacity').textContent = '75%';
+      }
+    });
+    document.getElementById('rngTextBgOpacity').addEventListener('input', function(e) {
+      var pct = Number(e.target.value) || 0;
+      state.textBgOpacity = pct / 100;
+      document.getElementById('lblTextBgOpacity').textContent = pct + '%';
+    });
+    document.getElementById('rngBlurStrength').addEventListener('input', function(e) {
+      state.blurStrength = Number(e.target.value) || 14;
+      document.getElementById('lblBlurStrength').textContent = String(state.blurStrength);
+    });
+    document.getElementById('inpStepVal').addEventListener('input', function(e) {
+      state.stepValue = e.target.value;
+    });
+    document.getElementById('btnStepReset').addEventListener('click', function() {
+      state.stepValue = '1';
+      document.getElementById('inpStepVal').value = '1';
+    });
+    document.getElementById('rngEraserSize').addEventListener('input', function(e) {
+      state.eraserSize = Number(e.target.value) || 24;
+      document.getElementById('lblEraserSize').textContent = state.eraserSize + 'px';
+    });
+
+    document.getElementById('inlineOk').addEventListener('click', commitInline);
+    document.getElementById('inlineCancel').addEventListener('click', function() {
+      document.getElementById('inlinePop').style.display = 'none';
+      state.inlineState = null;
+    });
+    document.getElementById('inlineInput').addEventListener('keydown', function(e) {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); commitInline(); }
+      if (e.key === 'Escape') { e.preventDefault(); document.getElementById('inlinePop').style.display = 'none'; state.inlineState = null; }
+    });
+
+    // Zoom & Toolbar toggle & Actions
+    document.getElementById('btnZoomOut').addEventListener('click', function() { applyZoom(state.zoom * 0.85); });
+    document.getElementById('btnZoomIn').addEventListener('click', function() { applyZoom(state.zoom * 1.18); });
+    document.getElementById('btnZoomFit').addEventListener('click', function() { applyZoom(computeInitialZoom()); });
+    document.getElementById('btnZoom100').addEventListener('click', function() { applyZoom(1); });
+    document.getElementById('btnToggleToolbar').addEventListener('click', function() {
+      toolbarWrap.classList.toggle('visible');
+    });
+    document.getElementById('btnCloseWin').addEventListener('click', function() { window.close(); });
+
+    document.getElementById('btnCopyOut').addEventListener('click', async function() {
+      var png = flattenPng();
+      if (window.obox && window.obox.env && window.obox.env.clipboard && window.obox.env.clipboard.writeImage) {
+        await window.obox.env.clipboard.writeImage(png);
+        showToast('已复制到剪贴板');
+      }
+    });
+    document.getElementById('btnSaveOut').addEventListener('click', async function() {
+      var png = flattenPng();
+      var res = await execCmd('screenshots.saveDataUrl', {
+        dataUrl: png,
+        prefix: IS_SCROLL_MASK ? 'scroll' : 'pin'
+      });
+      if (res && res.ok) showToast('已保存: ' + (res.filePath || ''));
+    });
+    document.getElementById('btnPinOut').addEventListener('click', async function() {
+      var png = flattenPng();
+      await execCmd('screenshots.pinImage', {
+        dataUrl: png,
+        width: IMG_W,
+        height: IMG_H
+      });
+      showToast('已生成置顶贴图');
+      if (IS_SCROLL_MASK) window.close();
+    });
+
+    // Right-click anywhere on canvas/viewport toggles annotation toolbar (Pin mode requirement!)
+    viewport.addEventListener('contextmenu', function(e) {
+      e.preventDefault();
+      toolbarWrap.classList.toggle('visible');
+      if (toolbarWrap.classList.contains('visible') && !state.tool) {
+        setTool('rect');
+      }
+    });
+
+    // Mouse wheel:
+    // - In Pin mode: smooth zoom (Alt+Wheel adjusts opacity; Shift+Wheel scrolls vertically if zoomed)
+    // - In Scroll Mask mode: natural vertical scroll (Ctrl+Wheel zooms!)
+    viewport.addEventListener('wheel', function(e) {
+      if (e.altKey) {
+        e.preventDefault();
+        state.opacity = Math.max(0.25, Math.min(1, state.opacity + (e.deltaY < 0 ? 0.08 : -0.08)));
+        canvas.style.opacity = String(state.opacity);
+        return;
+      }
+      if (!IS_SCROLL_MASK && !e.shiftKey) {
+        e.preventDefault();
+        var factor = e.deltaY < 0 ? 1.1 : 0.9;
+        applyZoom(state.zoom * factor);
+      } else if (IS_SCROLL_MASK && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        var factor2 = e.deltaY < 0 ? 1.1 : 0.9;
+        applyZoom(state.zoom * factor2);
+      }
+    }, { passive: false });
+
+    // Canvas drawing & annotation interaction
+    canvas.addEventListener('mousedown', function(ev) {
+      if (ev.button !== 0) return;
+      if (state.inlineState) commitInline();
+      if (!state.tool) return;
+
+      var pt = canvasPt(ev);
+      if (state.tool === 'select') {
+        var hit = hitTest(pt);
+        if (hit) {
+          state.selectedId = hit.id;
+          state.dragMove = { target: hit, last: pt };
+        } else {
+          state.selectedId = null;
+        }
+        return;
+      }
+      if (state.tool === 'step') {
+        var lbl = (state.stepValue || '1').trim() || '1';
+        state.annotations.push({
+          id: 'a-' + Date.now(),
+          type: 'step',
+          color: state.color,
+          strokeWidth: state.strokeWidth,
+          x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y,
+          label: lbl
+        });
+        state.redoStack = [];
+        state.stepValue = advanceStep(lbl);
+        document.getElementById('inpStepVal').value = state.stepValue;
+        render(false);
+        return;
+      }
+      if (state.tool === 'text') {
+        openInline('new-text', pt, ev.clientX, ev.clientY, '', null);
+        return;
+      }
+
+      var isShape = state.tool === 'rect' || state.tool === 'roundRect' || state.tool === 'ellipse';
+      var isFree = state.tool === 'pen' || state.tool === 'highlighter' || state.tool === 'eraser';
+      state.draft = {
+        id: 'a-' + Date.now(),
+        type: state.tool,
+        color: state.tool === 'cover' ? state.coverColor : state.color,
+        strokeWidth: state.tool === 'eraser' ? state.eraserSize : state.strokeWidth,
+        x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y,
+        points: isFree ? [pt] : null,
+        fillColor: isShape ? state.fillColor : null,
+        fillOpacity: isShape ? state.fillOpacity : 0,
+        strength: (state.tool === 'blur' || state.tool === 'mosaic') ? state.blurStrength : 0
+      };
+      render(false);
+    });
+
+    canvas.addEventListener('mousemove', function(ev) {
+      var pt = canvasPt(ev);
+      state.cursorPt = pt;
+      if (state.dragMove) {
+        var dx = pt.x - state.dragMove.last.x;
+        var dy = pt.y - state.dragMove.last.y;
+        state.dragMove.last = pt;
+        translateAnn(state.dragMove.target, dx, dy);
+        render(false);
+        return;
+      }
+      if (state.draft) {
+        var d = state.draft;
+        if (d.points) {
+          d.points.push(pt);
+        } else {
+          d.x2 = pt.x;
+          d.y2 = pt.y;
+        }
+        render(false);
+        return;
+      }
+      if (state.tool === 'eraser') {
+        render(false);
+      }
+    });
+
+    canvas.addEventListener('mouseleave', function() {
+      state.cursorPt = null;
+      if (state.tool === 'eraser') render(false);
+    });
+
+    window.addEventListener('mouseup', function() {
+      if (state.dragMove) {
+        state.dragMove = null;
+        return;
+      }
+      if (state.draft) {
+        var d = state.draft;
+        state.draft = null;
+        var ok = d.type === 'eraser'
+          ? (d.points && d.points.length >= 1)
+          : d.points
+            ? d.points.length >= 2
+            : Math.hypot(d.x2 - d.x1, d.y2 - d.y1) >= 4;
+        if (ok) {
+          state.annotations.push(d);
+          state.redoStack = [];
+        }
+        render(false);
+      }
+    });
+
+    canvas.addEventListener('dblclick', function(ev) {
+      var pt = canvasPt(ev);
+      var hit = hitTest(pt);
+      if (hit && (hit.type === 'text' || hit.type === 'step')) {
+        openInline(
+          hit.type === 'step' ? 'edit-step' : 'edit-text',
+          pt,
+          ev.clientX,
+          ev.clientY,
+          hit.type === 'step' ? hit.label : hit.text,
+          hit
+        );
+      }
+    });
+
+    window.addEventListener('keydown', function(e) {
+      if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (document.getElementById('clearModal').classList.contains('open')) {
+          document.getElementById('clearModal').classList.remove('open');
+        } else if (state.tool) {
+          state.tool = null;
+          syncStyleBar();
+        } else {
+          window.close();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) document.getElementById('btnRedo').click();
+        else document.getElementById('btnUndo').click();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        document.getElementById('btnRedo').click();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        document.getElementById('btnCopyOut').click();
+      }
+    });
+
+    baseImg.onload = function() {
+      IMG_W = baseImg.naturalWidth || IMG_W;
+      IMG_H = baseImg.naturalHeight || IMG_H;
+      canvas.width = IMG_W;
+      canvas.height = IMG_H;
+      baseCanvas.width = IMG_W;
+      baseCanvas.height = IMG_H;
+      annotLayer.width = IMG_W;
+      annotLayer.height = IMG_H;
+      baseCanvas.getContext('2d').drawImage(baseImg, 0, 0);
+      applyZoom(computeInitialZoom());
+      if (IS_SCROLL_MASK) {
+        setTool('rect');
+      } else {
+        syncStyleBar();
+      }
+      render(false);
+    };
+    baseImg.src = IMG_DATA_URL;
+  })();
+  </script>
+</body>
+</html>"##;
+
+    let title = if is_scroll_mask {
+        format!("滚动截屏标注 ({width}×{height})")
+    } else {
+        format!("贴图置顶 ({width}×{height})")
+    };
+    let header_title = if is_scroll_mask {
+        "滚动长图 · 蒙版标注（滚轮上下浏览）"
+    } else {
+        "置顶贴图（滚轮缩放 · 右键标注）"
+    };
+    template
+        .replace("__TITLE__", &title)
+        .replace("__HEADER_TITLE__", header_title)
+        .replace("__BORDER_COLOR__", if is_scroll_mask { "rgba(56,189,248,0.85)" } else { "rgba(255,255,255,0.2)" })
+        .replace("__PIN_BTN_DISPLAY__", if is_scroll_mask { "inline-flex" } else { "none" })
+        .replace("__TOOLBAR_INIT_CLASS__", if is_scroll_mask { "visible" } else { "" })
+        .replace("__VIEWPORT_CLASS__", if is_scroll_mask { "" } else { "pin-center" })
+        .replace("__IS_SCROLL_MASK__", if is_scroll_mask { "true" } else { "false" })
+        .replace("__DATA_URL__", data_url)
+        .replace("__IMG_W__", &width.to_string())
+        .replace("__IMG_H__", &height.to_string())
+}
+
+fn open_pin_window(
+    obox: &OboxApi,
+    data_url: &str,
+    img_w: u32,
+    img_h: u32,
+    preferred_bounds: Option<RectI32>,
+) {
+    let (screen_w, screen_h) = Monitor::all()
+        .ok()
+        .and_then(|ms| {
+            ms.iter()
+                .find(|m| m.is_primary().unwrap_or(false))
+                .or_else(|| ms.first())
+                .map(|m| {
+                    let sf = m.scale_factor().unwrap_or(1.0).max(1.0) as f64;
+                    let lw = (m.width().unwrap_or(1440) as f64 / sf).round() as u32;
+                    let lh = (m.height().unwrap_or(900) as f64 / sf).round() as u32;
+                    (lw.clamp(800, 3840), lh.clamp(600, 2160))
+                })
+        })
+        .unwrap_or((1440, 900));
+
+    let max_w = ((screen_w as f64) * 0.80).round().clamp(480.0, 1240.0);
+    let max_h = ((screen_h as f64) * 0.84).round().clamp(420.0, 840.0);
+
+    // Auto-scale long scrolling captures and large images neatly into viewport
+    let base_w = preferred_bounds
+        .filter(|b| img_h <= img_w.saturating_mul(2))
+        .map(|b| b.width as f64)
+        .unwrap_or(img_w.max(1) as f64);
+    let base_h = preferred_bounds
+        .filter(|b| img_h <= img_w.saturating_mul(2))
+        .map(|b| b.height as f64)
+        .unwrap_or(img_h.max(1) as f64);
+
+    let scale = (max_w / base_w).min(max_h / base_h).min(1.0);
+    let chrome_h = 34.0;
+    let win_w = ((base_w * scale).round() as u32).clamp(320, max_w as u32);
+    let win_h = ((base_h * scale + chrome_h).round() as u32).clamp(220, max_h as u32);
+
+    let html = build_interactive_image_window_html(data_url, img_w, img_h, false);
+    let _ = obox.window.open_window(&OpenNewWindowOptions {
+        id: Some(format!("screenshots-pin-{}", now_ms())),
+        title: format!("贴图 {}×{}", img_w, img_h),
+        icon: Some("Pin".to_string()),
+        target: Some("floating".to_string()),
+        width: Some(win_w),
+        height: Some(win_h),
+        x: preferred_bounds.map(|b| b.x),
+        y: preferred_bounds.map(|b| b.y),
+        resizable: Some(true),
+        always_on_top: Some(true),
+        frame: Some(false),
+        html: Some(html),
+        ..Default::default()
+    });
+}
+
+fn open_scroll_annotate_window(
+    obox: &OboxApi,
+    data_url: &str,
+    img_w: u32,
+    img_h: u32,
+    region_bounds: Option<RectI32>,
+) {
+    let win_w = region_bounds
+        .map(|b| b.width.clamp(580, 1280))
+        .unwrap_or_else(|| img_w.clamp(580, 1200));
+    let win_h = region_bounds
+        .map(|b| (b.height + 98).clamp(380, 860))
+        .unwrap_or(760);
+    let html = build_interactive_image_window_html(data_url, img_w, img_h, true);
+    let _ = obox.window.open_window(&OpenNewWindowOptions {
+        id: Some(format!("screenshots-scroll-annot-{}", now_ms())),
+        title: format!("滚动截屏标注 {}×{}", img_w, img_h),
+        icon: Some("ScrollText".to_string()),
+        target: Some("floating".to_string()),
+        width: Some(win_w),
+        height: Some(win_h),
+        x: region_bounds.map(|b| b.x.max(10)),
+        y: region_bounds.map(|b| (b.y - 36).max(10)),
+        resizable: Some(true),
+        always_on_top: Some(true),
+        frame: Some(false),
+        html: Some(html),
+        ..Default::default()
+    });
 }
 
 // ============================================================================
@@ -1937,13 +3729,14 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
         let resolution = cfg
             .get("resolution")
             .and_then(Value::as_str)
-            .unwrap_or("1080p");
+            .unwrap_or("source");
         let fps = cfg.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32;
         let bitrate_mode = cfg
             .get("bitrateMode")
             .and_then(Value::as_str)
             .unwrap_or("high");
         let save_dir = cfg.get("recordingSaveDirectory").and_then(Value::as_str);
+        let fallback_save_dir = cfg.get("saveDirectory").and_then(Value::as_str);
         let show_border = cfg
             .get("showRecordingBorder")
             .and_then(Value::as_bool)
@@ -1961,6 +3754,7 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             bitrate_mode,
             indicator_bounds,
             save_dir,
+            fallback_save_dir,
             show_border,
         )?;
         set_pending_action(json!({
@@ -1969,6 +3763,52 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             "recording": started
         }));
         obox.apps.open(APP_ID, Some("window"));
+        return Ok(started);
+    }
+
+    // Auto-scroll capture: immediately simulate slow downward scrolling and open Stop HUD outside region
+    if action == "scroll" || mode == "scroll" {
+        let interval_ms = cfg
+            .get("scrollAutoIntervalMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(360);
+        let step_ticks = cfg
+            .get("scrollStepTicks")
+            .and_then(Value::as_i64)
+            .unwrap_or(120) as i32;
+        let max_ov = cfg
+            .get("scrollMaxOverlap")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.75);
+        let region_bounds = spec.global_bounds;
+        let started = start_auto_scroll_session(
+            obox,
+            spec,
+            region_bounds,
+            interval_ms,
+            step_ticks,
+            max_ov,
+        )?;
+        let hud_x = region_bounds.map(|b| b.x.max(12));
+        let hud_y = region_bounds.map(|b| {
+            let below = b.y + b.height as i32 + 10;
+            if below > 760 { (b.y - 64).max(12) } else { below }
+        });
+        let _ = obox.window.open_window(&OpenNewWindowOptions {
+            id: Some("screenshots-scroll-hud".to_string()),
+            title: "滚动截屏控制".to_string(),
+            icon: Some("ScrollText".to_string()),
+            target: Some("floating".to_string()),
+            width: Some(360),
+            height: Some(54),
+            x: hud_x,
+            y: hud_y,
+            resizable: Some(false),
+            always_on_top: Some(true),
+            frame: Some(false),
+            html: Some(build_scroll_hud_html()),
+            ..Default::default()
+        });
         return Ok(started);
     }
 
@@ -2111,32 +3951,7 @@ fn run_overlay_workflow(obox: &OboxApi, ext_id: &str, mode: &str) -> Result<Valu
             }
         }
         "pin" => {
-            let win_w = spec
-                .global_bounds
-                .map(|b| b.width)
-                .unwrap_or(frame.width)
-                .clamp(160, 1280);
-            let win_h = spec
-                .global_bounds
-                .map(|b| b.height)
-                .unwrap_or(frame.height)
-                .clamp(120, 900);
-            let html = build_pin_window_html(&data_url, frame.width, frame.height);
-            let _ = obox.window.open_window(&OpenNewWindowOptions {
-                id: Some(format!("screenshots-pin-{}", now_ms())),
-                title: format!("贴图 {}×{}", frame.width, frame.height),
-                icon: Some("Pin".to_string()),
-                target: Some("floating".to_string()),
-                width: Some(win_w),
-                height: Some(win_h),
-                x: spec.global_bounds.map(|b| b.x),
-                y: spec.global_bounds.map(|b| b.y),
-                resizable: Some(true),
-                always_on_top: Some(true),
-                frame: Some(false),
-                html: Some(html),
-                ..Default::default()
-            });
+            open_pin_window(obox, &data_url, frame.width, frame.height, spec.global_bounds);
             Ok(json!({
                 "ok": true,
                 "action": "pin",
@@ -2408,7 +4223,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     .get("resolution")
                     .and_then(Value::as_str)
                     .or_else(|| cfg.get("resolution").and_then(Value::as_str))
-                    .unwrap_or("1080p");
+                    .unwrap_or("source");
                 let fps = opts
                     .get("fps")
                     .and_then(Value::as_u64)
@@ -2421,6 +4236,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     .unwrap_or("high");
                 let spec = parse_capture_spec(&opts);
                 let save_dir = cfg.get("recordingSaveDirectory").and_then(Value::as_str);
+                let fallback_save_dir = cfg.get("saveDirectory").and_then(Value::as_str);
                 let show_border = cfg
                     .get("showRecordingBorder")
                     .and_then(Value::as_bool)
@@ -2433,6 +4249,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     bitrate_mode,
                     None,
                     save_dir,
+                    fallback_save_dir,
                     show_border,
                 )?;
                 set_pending_action(json!({
@@ -2493,7 +4310,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     .get("resolution")
                     .and_then(Value::as_str)
                     .or_else(|| cfg.get("resolution").and_then(Value::as_str))
-                    .unwrap_or("1080p");
+                    .unwrap_or("source");
                 let fps = payload
                     .get("fps")
                     .and_then(Value::as_u64)
@@ -2511,6 +4328,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     spec.global_bounds
                 };
                 let save_dir = cfg.get("recordingSaveDirectory").and_then(Value::as_str);
+                let fallback_save_dir = cfg.get("saveDirectory").and_then(Value::as_str);
                 let show_border = cfg
                     .get("showRecordingBorder")
                     .and_then(Value::as_bool)
@@ -2523,6 +4341,7 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
                     bitrate_mode,
                     indicator_bounds,
                     save_dir,
+                    fallback_save_dir,
                     show_border,
                 )
             });
@@ -3153,8 +4972,183 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
         ctx.subscriptions.push(d);
     }
 
+    // Auto-scroll capture lifecycle, Scroll Mask Annotation, Pin Window, and Save DataURL commands
+    {
+        let obox_c = obox.clone();
+        let eid = ext_id.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.startAutoScroll", move |args| {
+                let payload = args.first().cloned().unwrap_or_else(|| json!({}));
+                let cfg = load_config(&obox_c, &eid);
+                let spec = parse_capture_spec(&payload);
+                let interval_ms = payload
+                    .get("intervalMs")
+                    .and_then(Value::as_u64)
+                    .or_else(|| cfg.get("scrollAutoIntervalMs").and_then(Value::as_u64))
+                    .unwrap_or(360);
+                let step_ticks = payload
+                    .get("stepTicks")
+                    .and_then(Value::as_i64)
+                    .or_else(|| cfg.get("scrollStepTicks").and_then(Value::as_i64))
+                    .unwrap_or(120) as i32;
+                let max_ov = payload
+                    .get("maxOverlapRatio")
+                    .and_then(Value::as_f64)
+                    .or_else(|| cfg.get("scrollMaxOverlap").and_then(Value::as_f64))
+                    .unwrap_or(0.75);
+                start_auto_scroll_session(
+                    &obox_c,
+                    spec.clone(),
+                    spec.global_bounds,
+                    interval_ms,
+                    step_ticks,
+                    max_ov,
+                )
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let eid = ext_id.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.stopAutoScroll", move |_| {
+                let res = stop_active_scroll_session(&obox_c)?;
+                if let (Some(url), Some(w), Some(h)) = (
+                    res.get("dataUrl").and_then(Value::as_str),
+                    res.get("width").and_then(Value::as_u64),
+                    res.get("height").and_then(Value::as_u64),
+                ) {
+                    save_capture_history_entry(
+                        &obox_c,
+                        &eid,
+                        "scroll",
+                        &format!("滚动长图 {}×{}", w, h),
+                        w as u32,
+                        h as u32,
+                        url,
+                    );
+                }
+                Ok(res)
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let d = obox
+            .commands
+            .register_command("screenshots.scrollStatus", move |_| Ok(scroll_status_json()));
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let eid = ext_id.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.finishScrollAndAnnotate", move |_| {
+                let res = stop_active_scroll_session(&obox_c)?;
+                let data_url = res
+                    .get("dataUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let w = res.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let h = res.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if data_url.is_empty() || w == 0 || h == 0 {
+                    return Ok(json!({ "ok": false, "error": "No stitched scroll image" }));
+                }
+                save_capture_history_entry(
+                    &obox_c,
+                    &eid,
+                    "scroll",
+                    &format!("滚动长图 {}×{}", w, h),
+                    w,
+                    h,
+                    &data_url,
+                );
+                let region_bounds = parse_rect(res.get("regionBounds"));
+                open_scroll_annotate_window(&obox_c, &data_url, w, h, region_bounds);
+                Ok(res)
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.pinImage", move |args| {
+                let payload = args.first().cloned().unwrap_or_else(|| json!({}));
+                let data_url = payload
+                    .get("dataUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if data_url.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "dataUrl is required" }));
+                }
+                let w = payload.get("width").and_then(Value::as_u64).unwrap_or(800) as u32;
+                let h = payload.get("height").and_then(Value::as_u64).unwrap_or(600) as u32;
+                let bounds = parse_rect(payload.get("bounds"));
+                open_pin_window(&obox_c, &data_url, w.max(1), h.max(1), bounds);
+                Ok(json!({ "ok": true, "width": w, "height": h }))
+            });
+        ctx.subscriptions.push(d);
+    }
+    {
+        let obox_c = obox.clone();
+        let eid = ext_id.clone();
+        let d = obox
+            .commands
+            .register_command("screenshots.saveDataUrl", move |args| {
+                let payload = args.first().cloned().unwrap_or_else(|| json!({}));
+                let data_url = payload
+                    .get("dataUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if data_url.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "dataUrl is required" }));
+                }
+                let cfg = load_config(&obox_c, &eid);
+                let prefix = payload
+                    .get("prefix")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| cfg.get("fileNamePrefix").and_then(Value::as_str))
+                    .unwrap_or("screenshot");
+                let frame = decode_png_data_url(data_url)?;
+                let png_bytes = encode_png_bytes(frame.width, frame.height, &frame.rgba)?;
+                let file_name = format!("{prefix}-{}.png", now_ms());
+                let save_dir = cfg
+                    .get("saveDirectory")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let default_path = if !save_dir.is_empty() && Path::new(save_dir).is_dir() {
+                    Path::new(save_dir).join(&file_name).to_string_lossy().to_string()
+                } else {
+                    file_name
+                };
+                let picked = obox_c.window.show_save_dialog(Some(&SaveDialogOptions {
+                    title: Some("保存截图".to_string()),
+                    default_path: Some(default_path),
+                    filters: Some(vec![FileDialogFilter {
+                        name: "PNG Image".to_string(),
+                        extensions: vec!["png".to_string()],
+                    }]),
+                }));
+                if let Some(save_path) = picked {
+                    fs::write(&save_path, &png_bytes)
+                        .map_err(|e| format!("Failed to save image: {e}"))?;
+                    Ok(json!({ "ok": true, "filePath": save_path }))
+                } else {
+                    Ok(json!({ "ok": false, "canceled": true }))
+                }
+            });
+        ctx.subscriptions.push(d);
+    }
+
     ctx.logger.info(
-        "screenshots Rust extension activated (xcap multi-screen capture + MJPEG AVI recorder + single-row tray bar)",
+        "screenshots Rust extension activated (xcap multi-screen capture + MJPEG AVI recorder + auto-scroll + pin annotation)",
     );
     Ok(json!({
         "ready": true,
@@ -3164,6 +5158,14 @@ fn activate(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String>
 }
 
 fn deactivate() {
+    if let Ok(mut guard) = scroll_slot().lock() {
+        if let Some(mut sess) = guard.take() {
+            sess.shared.stop_flag.store(true, Ordering::SeqCst);
+            if let Some(handle) = sess.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
     if let Ok(mut guard) = recording_slot().lock() {
         if let Some(mut rec) = guard.take() {
             rec.shared.stop_flag.store(true, Ordering::SeqCst);

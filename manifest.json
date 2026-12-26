@@ -216,6 +216,42 @@
         "title": "选择默认保存目录",
         "icon": "FolderOpen",
         "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.startAutoScroll",
+        "title": "开始自动滚动截屏",
+        "icon": "ScrollText",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.stopAutoScroll",
+        "title": "停止自动滚动截屏",
+        "icon": "Square",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.scrollStatus",
+        "title": "获取自动滚动状态",
+        "icon": "Activity",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.finishScrollAndAnnotate",
+        "title": "完成滚动并进入蒙版标注",
+        "icon": "Check",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.pinImage",
+        "title": "贴图置顶显示",
+        "icon": "Pin",
+        "category": "Screenshots"
+      },
+      {
+        "command": "screenshots.saveDataUrl",
+        "title": "保存图片文件",
+        "icon": "Download",
+        "category": "Screenshots"
       }
     ],
     "keybindings": [
